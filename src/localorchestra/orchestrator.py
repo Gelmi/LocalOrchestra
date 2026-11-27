@@ -1,4 +1,4 @@
-"""Orchestrator: polls Frontier, schedules concurrent Runs, and drives PR lifecycles."""
+"""Orchestrator: polls Frontier, coordinates concurrent Runs, and drives PR lifecycles."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import zip_longest
 from typing import Callable
 
 from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
@@ -43,11 +44,31 @@ class _ExecutionTarget:
 
 
 @dataclass(frozen=True)
-class _PreparedRun:
-    """Reserved Run slot ready to execute concurrently in a thread pool."""
+class _RunContext:
+    """Shared reservation context passed between Run preparation and execution."""
 
     run_id: str
-    fn: Callable[[], Run | None]
+    project: ProjectConfig
+    ticket: Ticket
+    task: TaskType
+    target: _ExecutionTarget
+    branch_name: str
+    prompt: str
+    timeout_seconds: int
+    checkout_existing: bool
+    summary_model: type[RunSummary] | type[ReviewVerdict]
+    pr_number: int | None = None
+    attempt: int = 1
+    release_on_failure: bool = True
+    escalate_model: bool = False
+
+
+@dataclass(frozen=True)
+class _PreparedRun:
+    """Reserved Run ready to execute concurrently in a thread pool."""
+
+    run_id: str
+    execute: Callable[[], Run | None]
 
 
 class Orchestrator:
@@ -66,46 +87,97 @@ class Orchestrator:
         self.tracker = tracker
         self.providers = providers
         self.runners = runners
+        self._daemon_pool: ThreadPoolExecutor | None = None
+        self._inflight: list[Future[Run | None]] = []
 
-    def tick(self) -> list[Run]:
-        """Execute one polling cycle, dispatching eligible Runs concurrently up to slot caps."""
-        prepared: list[_PreparedRun] = []
+    def tick(self, *, wait: bool = True) -> list[Run]:
+        """Poll all repositories fairly, reserve slots, and execute Runs concurrently.
 
-        # Phase 1: Prepare & reserve slots atomically (claims, Run rows as RUNNING)
-        for project in self.config.projects:
-            for lifecycle in self.db.get_active_pr_lifecycles(project.repo):
-                job = self._prepare_pr_lifecycle(project, lifecycle)
-                if job is not None:
-                    prepared.append(job)
-
-            frontier = compute_frontier(self.tracker, self.db, project.repo)
-            logger.info("Frontier for %s: %d ticket(s)", project.repo, len(frontier))
-
-            for ticket in frontier:
-                job = self._prepare_implement(project, ticket)
-                if job is not None:
-                    prepared.append(job)
+        When `wait=True` (default), blocks until the dispatched batch finishes and
+        returns completed Runs. When `wait=False` (used by the 60s daemon loop),
+        submits Runs to a background pool without blocking the next poll interval.
+        """
+        self._prune_finished_futures()
+        prepared = self._collect_and_prepare()
 
         if not prepared:
             return []
 
+        if not wait:
+            if self._daemon_pool is None:
+                self._daemon_pool = ThreadPoolExecutor(
+                    max_workers=max(1, self.config.max_concurrent_runs)
+                )
+            for item in prepared:
+                self._inflight.append(self._daemon_pool.submit(item.execute))
+            return []
+
         if len(prepared) == 1:
-            single = prepared[0].fn()
+            single = prepared[0].execute()
             return [single] if single else []
 
-        # Phase 2: Execute prepared Runs concurrently
         completed: dict[str, Run] = {}
         max_workers = max(1, min(len(prepared), self.config.max_concurrent_runs))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures: dict[Future[Run | None], str] = {
-                pool.submit(job.fn): job.run_id for job in prepared
+                pool.submit(item.execute): item.run_id for item in prepared
             }
             for fut in as_completed(futures):
                 run = fut.result()
                 if run is not None:
                     completed[futures[fut]] = run
 
-        return [completed[job.run_id] for job in prepared if job.run_id in completed]
+        return [completed[item.run_id] for item in prepared if item.run_id in completed]
+
+    def shutdown(self) -> None:
+        """Wait for any background daemon Runs and close the pool."""
+        for fut in self._inflight:
+            fut.result()
+        self._inflight.clear()
+        if self._daemon_pool is not None:
+            self._daemon_pool.shutdown(wait=True)
+            self._daemon_pool = None
+
+    def _prune_finished_futures(self) -> None:
+        still_running: list[Future[Run | None]] = []
+        for fut in self._inflight:
+            if fut.done():
+                try:
+                    fut.result()
+                except Exception as exc:
+                    logger.exception("Background Run failed unexpectedly: %s", exc)
+            else:
+                still_running.append(fut)
+        self._inflight = still_running
+
+    def _collect_and_prepare(self) -> list[_PreparedRun]:
+        """Gather active PR lifecycles and Frontier tickets across all repos fairly."""
+        prepared: list[_PreparedRun] = []
+
+        # 1. Active PR lifecycles across all repositories
+        for project in self.config.projects:
+            for lifecycle in self.db.get_active_pr_lifecycles(project.repo):
+                item = self._prepare_pr_lifecycle(project, lifecycle)
+                if item is not None:
+                    prepared.append(item)
+
+        # 2. Compute Frontier for every repository and interleave round-robin for fairness
+        per_repo_tickets: list[list[tuple[ProjectConfig, Ticket]]] = []
+        for project in self.config.projects:
+            frontier = compute_frontier(self.tracker, self.db, project.repo)
+            logger.info("Frontier for %s: %d ticket(s)", project.repo, len(frontier))
+            per_repo_tickets.append([(project, t) for t in frontier])
+
+        for group in zip_longest(*per_repo_tickets):
+            for entry in group:
+                if entry is None:
+                    continue
+                project, ticket = entry
+                item = self._prepare_implement(project, ticket)
+                if item is not None:
+                    prepared.append(item)
+
+        return prepared
 
     # -- Initial implement Run ------------------------------------------------
 
@@ -125,36 +197,26 @@ class Orchestrator:
             logger.warning("Failed to claim assignee on %s#%d: %s", ticket.repo, ticket.number, e)
             return None
 
-        branch_name = f"orch/{ticket.number}-{_slugify(ticket.title)}"
-        self._reserve_run(
+        ctx = _RunContext(
             run_id=run_id,
+            project=project,
             ticket=ticket,
             task=TaskType.IMPLEMENT,
             target=target,
-            branch_name=branch_name,
+            branch_name=f"orch/{ticket.number}-{_slugify(ticket.title)}",
+            prompt=build_implement_prompt(ticket, check_commands=project.check_commands),
+            timeout_seconds=self.config.implement_timeout_seconds,
+            checkout_existing=False,
+            summary_model=RunSummary,
+            release_on_failure=True,
         )
 
-        def execute_job() -> Run | None:
-            prompt = build_implement_prompt(ticket, check_commands=project.check_commands)
-            result, run = self._execute_reserved_run(
-                run_id=run_id,
-                project=project,
-                ticket=ticket,
-                task=TaskType.IMPLEMENT,
-                target=target,
-                branch_name=branch_name,
-                prompt=prompt,
-                timeout_seconds=self.config.implement_timeout_seconds,
-                checkout_existing=False,
-                summary_model=RunSummary,
-                release_on_failure=True,
-            )
-            if result is None or run is None:
-                return run
-
+        def on_success(result: RunnerResult) -> Run | None:
             assert isinstance(result.summary, RunSummary)
             if not target.runner.push_branch(result.repo_dir, result.branch):
-                return self._fail_run(run_id, ticket, f"Failed to push branch {result.branch}", release_claim=True)
+                return self._fail_run(
+                    run_id, ticket, f"Failed to push branch {result.branch}", release_claim=True
+                )
 
             pr_number = self.tracker.create_draft_pr(
                 project.repo,
@@ -178,7 +240,7 @@ class Orchestrator:
             logger.info("Run %s succeeded: Draft PR #%d for %s#%d", run_id[:8], pr_number, ticket.repo, ticket.number)
             return self.db.get_run(run_id)
 
-        return _PreparedRun(run_id=run_id, fn=execute_job)
+        return self._reserve_and_wrap(ctx, on_success)
 
     # -- Post-Draft-PR lifecycle (CI -> Review -> Rework -> Ready / Human) ----
 
@@ -219,34 +281,23 @@ class Orchestrator:
             return None
 
         run_id = str(uuid.uuid4())
-        attempt = lifecycle.rework_count + 1
-        self._reserve_run(
+        ctx = _RunContext(
             run_id=run_id,
+            project=project,
             ticket=ticket,
             task=TaskType.REVIEW,
             target=target,
             branch_name=lifecycle.branch,
+            prompt=build_review_prompt(ticket),
+            timeout_seconds=self.config.review_timeout_seconds,
+            checkout_existing=True,
+            summary_model=ReviewVerdict,
             pr_number=lifecycle.pr_number,
-            attempt=attempt,
+            attempt=lifecycle.rework_count + 1,
+            release_on_failure=False,
         )
 
-        def execute_job() -> Run | None:
-            result, run = self._execute_reserved_run(
-                run_id=run_id,
-                project=project,
-                ticket=ticket,
-                task=TaskType.REVIEW,
-                target=target,
-                branch_name=lifecycle.branch,
-                prompt=build_review_prompt(ticket),
-                timeout_seconds=self.config.review_timeout_seconds,
-                checkout_existing=True,
-                summary_model=ReviewVerdict,
-                release_on_failure=False,
-            )
-            if result is None or run is None:
-                return run
-
+        def on_success(result: RunnerResult) -> Run | None:
             assert isinstance(result.summary, ReviewVerdict)
             verdict = result.summary
             review_comment = (
@@ -273,7 +324,7 @@ class Orchestrator:
 
             return self.db.get_run(run_id)
 
-        return _PreparedRun(run_id=run_id, fn=execute_job)
+        return self._reserve_and_wrap(ctx, on_success)
 
     def _prepare_rework(
         self, project: ProjectConfig, ticket: Ticket, lifecycle: PrLifecycle
@@ -292,42 +343,29 @@ class Orchestrator:
 
         attempt = lifecycle.rework_count + 1
         run_id = str(uuid.uuid4())
-        self._reserve_run(
+        ctx = _RunContext(
             run_id=run_id,
+            project=project,
             ticket=ticket,
             task=TaskType.REWORK,
             target=target,
             branch_name=lifecycle.branch,
-            pr_number=lifecycle.pr_number,
-            attempt=attempt,
-        )
-
-        def execute_job() -> Run | None:
-            prompt = build_rework_prompt(
+            prompt=build_rework_prompt(
                 ticket,
                 feedback=lifecycle.feedback,
                 attempt=attempt,
                 check_commands=project.check_commands,
-            )
-            result, run = self._execute_reserved_run(
-                run_id=run_id,
-                project=project,
-                ticket=ticket,
-                task=TaskType.REWORK,
-                target=target,
-                branch_name=lifecycle.branch,
-                prompt=prompt,
-                timeout_seconds=self.config.implement_timeout_seconds,
-                checkout_existing=True,
-                summary_model=RunSummary,
-                release_on_failure=False,
-                escalate_model=True,
-            )
-            if result is None or run is None:
-                if run and run.status == RunStatus.FAILED and not self.db.is_provider_cooling(target.provider.name):
-                    self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
-                return run
+            ),
+            timeout_seconds=self.config.implement_timeout_seconds,
+            checkout_existing=True,
+            summary_model=RunSummary,
+            pr_number=lifecycle.pr_number,
+            attempt=attempt,
+            release_on_failure=False,
+            escalate_model=True,
+        )
 
+        def on_success(result: RunnerResult) -> Run | None:
             assert isinstance(result.summary, RunSummary)
             if not target.runner.push_branch(result.repo_dir, lifecycle.branch):
                 self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
@@ -339,7 +377,11 @@ class Orchestrator:
             self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.AWAITING_CI)
             return self.db.get_run(run_id)
 
-        return _PreparedRun(run_id=run_id, fn=execute_job)
+        def on_failure(run: Run | None) -> None:
+            if run and run.status == RunStatus.FAILED and not self.db.is_provider_cooling(target.provider.name):
+                self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
+
+        return self._reserve_and_wrap(ctx, on_success, on_failure=on_failure)
 
     def _record_rework_attempt(
         self,
@@ -386,81 +428,90 @@ class Orchestrator:
 
     # -- Shared Run reservation, execution & target selection -----------------
 
-    def _reserve_run(
+    def _reserve_and_wrap(
         self,
+        ctx: _RunContext,
+        on_success: Callable[[RunnerResult], Run | None],
         *,
-        run_id: str,
-        ticket: Ticket,
-        task: TaskType,
-        target: _ExecutionTarget,
-        branch_name: str,
-        pr_number: int | None = None,
-        attempt: int = 1,
-    ) -> None:
+        on_failure: Callable[[Run | None], None] | None = None,
+    ) -> _PreparedRun:
         run = Run(
-            id=run_id,
-            repo=ticket.repo,
-            ticket_number=ticket.number,
-            task=task,
-            provider=target.provider.name,
-            worker_node=target.worker_node_config.name,
-            branch=branch_name,
-            pr_number=pr_number,
-            attempt=attempt,
+            id=ctx.run_id,
+            repo=ctx.ticket.repo,
+            ticket_number=ctx.ticket.number,
+            task=ctx.task,
+            provider=ctx.target.provider.name,
+            worker_node=ctx.target.worker_node_config.name,
+            branch=ctx.branch_name,
+            pr_number=ctx.pr_number,
+            attempt=ctx.attempt,
         )
         self.db.insert_run(run)
-        self.db.update_run_status(run_id, RunStatus.RUNNING)
+        self.db.update_run_status(ctx.run_id, RunStatus.RUNNING)
+
+        def execute() -> Run | None:
+            result: RunnerResult | None = None
+            try:
+                result, failed_run = self._execute_reserved_run(ctx)
+                if result is None:
+                    if on_failure:
+                        on_failure(failed_run)
+                    return failed_run
+                return on_success(result)
+            except Exception as exc:
+                logger.exception("Unexpected error in Run %s: %s", ctx.run_id[:8], exc)
+                failed = self._fail_run(
+                    ctx.run_id,
+                    ctx.ticket,
+                    f"Unhandled runner exception: {exc}",
+                    release_claim=ctx.release_on_failure,
+                )
+                if on_failure:
+                    on_failure(failed)
+                return failed
+            finally:
+                if result and result.workdir:
+                    ctx.target.runner.cleanup_workdir(result.workdir)
+
+        return _PreparedRun(run_id=ctx.run_id, execute=execute)
 
     def _execute_reserved_run(
-        self,
-        *,
-        run_id: str,
-        project: ProjectConfig,
-        ticket: Ticket,
-        task: TaskType,
-        target: _ExecutionTarget,
-        branch_name: str,
-        prompt: str,
-        timeout_seconds: int,
-        checkout_existing: bool,
-        summary_model: type[RunSummary] | type[ReviewVerdict],
-        release_on_failure: bool = True,
-        escalate_model: bool = False,
+        self, ctx: _RunContext
     ) -> tuple[RunnerResult | None, Run | None]:
-        docker_image = project.docker_image or self.config.universal_docker_image
-        session_mount = target.provider.resolve_session_mount(
-            target.provider_config, target.worker_node_config
+        docker_image = ctx.project.docker_image or self.config.universal_docker_image
+        session_mount = ctx.target.provider.resolve_session_mount(
+            ctx.target.provider_config, ctx.target.worker_node_config
         )
-        model_override = target.provider_config.rework_model if escalate_model else None
-        effort_override = target.provider_config.rework_effort if escalate_model else None
+        model_override = ctx.target.provider_config.rework_model if ctx.escalate_model else None
+        effort_override = ctx.target.provider_config.rework_effort if ctx.escalate_model else None
 
         logger.info(
             "Dispatching %s Run %s for %s#%d on %s via %s",
-            task.value, run_id[:8], ticket.repo, ticket.number,
-            target.worker_node_config.name, target.provider.name,
+            ctx.task.value, ctx.run_id[:8], ctx.ticket.repo, ctx.ticket.number,
+            ctx.target.worker_node_config.name, ctx.target.provider.name,
         )
 
-        result = target.runner.execute(
-            run_id=run_id,
-            project=project,
-            branch_name=branch_name,
-            prompt=prompt,
-            provider_cmd=target.provider.build_container_command(
+        result = ctx.target.runner.execute(
+            run_id=ctx.run_id,
+            project=ctx.project,
+            branch_name=ctx.branch_name,
+            prompt=ctx.prompt,
+            provider_cmd=ctx.target.provider.build_container_command(
                 "/run/prompt.txt",
                 model_override=model_override,
                 effort_override=effort_override,
             ),
-            provider_env=target.provider.build_env(target.worker_node_config),
+            provider_env=ctx.target.provider.build_env(ctx.target.worker_node_config),
             docker_image=docker_image,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=ctx.timeout_seconds,
             session_mount=session_mount,
-            checkout_existing=checkout_existing,
-            summary_model=summary_model,
+            checkout_existing=ctx.checkout_existing,
+            summary_model=ctx.summary_model,
         )
 
-        try:
-            if not result.success or result.summary is None:
-                parsed = target.provider.parse_result(
+        if not result.success or result.summary is None:
+            try:
+                parsed = ctx.target.provider.parse_result(
                     result.returncode,
                     result.stdout,
                     result.stderr,
@@ -469,24 +520,25 @@ class Orchestrator:
                 if parsed.rate_limited:
                     until = parsed.reset_at or (
                         datetime.now(timezone.utc)
-                        + timedelta(seconds=target.provider_config.cooldown_seconds)
+                        + timedelta(seconds=ctx.target.provider_config.cooldown_seconds)
                     )
-                    self.db.set_cooldown(target.provider.name, until, parsed.error or "rate limited")
+                    self.db.set_cooldown(ctx.target.provider.name, until, parsed.error or "rate limited")
                     logger.warning(
                         "Provider %s rate-limited; cooling down until %s",
-                        target.provider.name, until.isoformat(),
+                        ctx.target.provider.name, until.isoformat(),
                     )
                 failed_run = self._fail_run(
-                    run_id,
-                    ticket,
+                    ctx.run_id,
+                    ctx.ticket,
                     result.error or parsed.error,
-                    release_claim=release_on_failure,
+                    release_claim=ctx.release_on_failure,
                 )
                 return None, failed_run
-            return result, self.db.get_run(run_id)
-        finally:
-            if result.workdir:
-                target.runner.cleanup_workdir(result.workdir)
+            finally:
+                if result.workdir:
+                    ctx.target.runner.cleanup_workdir(result.workdir)
+
+        return result, self.db.get_run(ctx.run_id)
 
     def _complete_run(
         self, run_id: str, branch: str, pr_number: int, summary_artifact: dict

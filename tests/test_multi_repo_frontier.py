@@ -187,20 +187,88 @@ def test_concurrent_dispatch_across_repos_and_same_repo_respects_limits() -> Non
         runners={"local-lxc": runner},
     )
 
-    # First tick caps concurrency at max_concurrent_runs=2 while executing them in parallel
+    # First tick interleaves RepoA #1 and RepoB #3 fairly (max_concurrent_runs=2) in parallel
     runs_tick1 = orch.tick()
     assert len(runs_tick1) == 2
+    assert {(r.repo, r.ticket_number) for r in runs_tick1} == {
+        ("Gelmi/RepoA", 1),
+        ("Gelmi/RepoB", 3),
+    }
     assert all(r.status == RunStatus.SUCCEEDED for r in runs_tick1)
     assert runner.peak == 2
 
-    # Second tick advances RepoA #1 and #2 reviews (filling max_concurrent_runs=2)
+    # Second tick advances RepoA #1 and RepoB #3 reviews (filling max_concurrent_runs=2)
     runs_tick2 = orch.tick()
     assert len(runs_tick2) == 2
     assert all(r.task.value == "review" for r in runs_tick2)
 
-    # Third tick picks up RepoB #3 while blocked #4 in RepoA still waits
+    # Third tick picks up RepoA #2 while blocked #4 still waits
     runs_tick3 = orch.tick()
-    assert [r.ticket_number for r in runs_tick3] == [3]
-    assert runs_tick3[0].repo == "Gelmi/RepoB"
+    assert [(r.repo, r.ticket_number) for r in runs_tick3] == [("Gelmi/RepoA", 2)]
     assert runs_tick3[0].task.value == "implement"
+    db.close()
+
+
+def test_unhandled_runner_exception_does_not_abort_sibling_runs() -> None:
+    db = Database(":memory:")
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(repo="Gelmi/RepoA", number=1, title="Exploding", labels=[TicketState.READY_FOR_AGENT.value])
+    )
+    tracker.add_ticket(
+        Ticket(repo="Gelmi/RepoB", number=2, title="Healthy", labels=[TicketState.READY_FOR_AGENT.value])
+    )
+
+    class ExplodingRunner(FakeRunner):
+        def execute(self, **kwargs):  # type: ignore[override]
+            if kwargs["project"].repo == "Gelmi/RepoA":
+                raise RuntimeError("boom")
+            return super().execute(**kwargs)
+
+    config = OrchestratorConfig(
+        max_concurrent_runs=2,
+        projects=[ProjectConfig(repo="Gelmi/RepoA"), ProjectConfig(repo="Gelmi/RepoB")],
+        providers=[ProviderConfig(name="claude", cli_command="claude", max_concurrent=2)],
+        worker_nodes=[WorkerNodeConfig(name="local-lxc", max_concurrent=2)],
+    )
+    orch = Orchestrator(
+        config=config,
+        db=db,
+        tracker=tracker,
+        providers={"claude": ClaudeAdapter()},
+        runners={"local-lxc": ExplodingRunner()},
+    )
+
+    runs = orch.tick()
+    by_repo = {r.repo: r for r in runs}
+    assert by_repo["Gelmi/RepoA"].status == RunStatus.FAILED
+    assert db.is_claimed("Gelmi/RepoA", 1) is False
+    assert by_repo["Gelmi/RepoB"].status == RunStatus.SUCCEEDED
+    db.close()
+
+
+def test_nonblocking_daemon_tick_submits_and_shuts_down_cleanly() -> None:
+    db = Database(":memory:")
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(repo="Gelmi/DemoRepo", number=1, title="Async tick", labels=[TicketState.READY_FOR_AGENT.value])
+    )
+    config = OrchestratorConfig(
+        projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
+        providers=[ProviderConfig(name="claude", cli_command="claude")],
+        worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+    )
+    runner = FakeRunner()
+    orch = Orchestrator(
+        config=config,
+        db=db,
+        tracker=tracker,
+        providers={"claude": ClaudeAdapter()},
+        runners={"local-lxc": runner},
+    )
+
+    assert orch.tick(wait=False) == []
+    orch.shutdown()
+    assert len(runner.executions) == 1
+    assert len(tracker.prs) == 1
     db.close()

@@ -123,46 +123,38 @@ class GitHubTracker(TicketTracker):
     def list_ready_tickets_conditional(
         self, repo: str, etag: str | None = None
     ) -> PollResult:
-        """Poll GitHub REST issues endpoint with If-None-Match ETag caching."""
-        endpoint = f"repos/{repo}/issues?state=open&labels={TicketState.READY_FOR_AGENT.value}&per_page=100"
-        cmd = ["gh", "api", "-i", endpoint]
-        if etag:
-            cmd.extend(["-H", f"If-None-Match: {etag}"])
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        raw_out = result.stdout or ""
-        header_block, _, body_block = raw_out.partition("\r\n\r\n")
-        if not body_block and "\n\n" in raw_out:
-            header_block, _, body_block = raw_out.partition("\n\n")
+        """Poll GitHub REST issues endpoint with If-None-Match ETag caching and pagination."""
+        endpoint: str | None = (
+            f"repos/{repo}/issues?state=open&labels={TicketState.READY_FOR_AGENT.value}&per_page=100"
+        )
+        tickets: list[Ticket] = []
+        first_etag: str | None = None
+        page_index = 0
 
-        status_line = header_block.splitlines()[0] if header_block else ""
-        if " 304" in status_line:
-            return PollResult(not_modified=True, etag=etag, tickets=[])
+        while endpoint is not None:
+            cmd = ["gh", "api", "-i", endpoint]
+            if etag and page_index == 0:
+                cmd.extend(["-H", f"If-None-Match: {etag}"])
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            status_code, headers, body_block = _parse_http_response(result.stdout or "")
 
-        if result.returncode != 0:
-            raise subprocess.CalledProcessError(
-                result.returncode, cmd, output=result.stdout, stderr=result.stderr
-            )
+            if status_code == 304 and page_index == 0:
+                return PollResult(not_modified=True, etag=etag, tickets=[])
 
-        new_etag: str | None = None
-        for line in header_block.splitlines():
-            if line.lower().startswith("etag:"):
-                new_etag = line.split(":", 1)[1].strip()
-                break
+            if result.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    result.returncode, cmd, output=result.stdout, stderr=result.stderr
+                )
 
-        items = json.loads(body_block) if body_block.strip() else []
-        tickets = [
-            Ticket(
-                repo=repo,
-                number=item["number"],
-                title=item["title"],
-                body=item.get("body") or "",
-                labels=[lbl["name"] for lbl in item.get("labels", [])],
-                assignee=(item["assignees"][0]["login"] if item.get("assignees") else None),
-            )
-            for item in items
-            if "pull_request" not in item
-        ]
-        return PollResult(not_modified=False, etag=new_etag, tickets=tickets)
+            if page_index == 0:
+                first_etag = headers.get("etag")
+
+            items = json.loads(body_block) if body_block.strip() else []
+            tickets.extend(_ticket_from_rest_issue(repo, item) for item in items if "pull_request" not in item)
+            endpoint = _extract_next_link(headers.get("link", ""))
+            page_index += 1
+
+        return PollResult(not_modified=False, etag=first_etag, tickets=tickets)
 
     def get_ticket(self, repo: str, number: int) -> Ticket | None:
         raw = self._gh(
@@ -273,6 +265,47 @@ class GitHubTracker(TicketTracker):
         logger.debug("gh: %s", " ".join(cmd))
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
         return result.stdout
+
+
+def _parse_http_response(raw: str) -> tuple[int, dict[str, str], str]:
+    """Parse HTTP status code, lowercase headers, and body from `gh api -i` output."""
+    header_block, sep, body_block = raw.partition("\r\n\r\n")
+    if not sep:
+        header_block, _, body_block = raw.partition("\n\n")
+    lines = header_block.splitlines()
+    status_code = 0
+    if lines:
+        parts = lines[0].split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            status_code = int(parts[1])
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return status_code, headers, body_block
+
+
+def _extract_next_link(link_header: str) -> str | None:
+    """Extract the `rel="next"` path from a GitHub Link header."""
+    for part in link_header.split(","):
+        if 'rel="next"' in part:
+            start = part.find("<")
+            end = part.find(">", start + 1)
+            if start != -1 and end != -1:
+                return part[start + 1 : end]
+    return None
+
+
+def _ticket_from_rest_issue(repo: str, item: dict) -> Ticket:
+    return Ticket(
+        repo=repo,
+        number=item["number"],
+        title=item["title"],
+        body=item.get("body") or "",
+        labels=[lbl["name"] for lbl in item.get("labels", [])],
+        assignee=(item["assignees"][0]["login"] if item.get("assignees") else None),
+    )
 
 
 class FakeTracker(TicketTracker):

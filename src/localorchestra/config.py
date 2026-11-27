@@ -95,8 +95,8 @@ def load_config(path: Path) -> OrchestratorConfig:
         if not reg_path.is_absolute():
             reg_path = path.parent / reg_path
         reg_data = _parse_structured_file(reg_path)
-        raw_projects = reg_data.get("projects", []) if isinstance(reg_data, dict) else reg_data
-        extra = [ProjectConfig.model_validate(item) for item in raw_projects]
+        assert isinstance(reg_data, dict)
+        extra = [ProjectConfig.model_validate(item) for item in reg_data.get("projects", [])]
         existing = {p.repo for p in config.projects}
         config.projects.extend(p for p in extra if p.repo not in existing)
     return config
