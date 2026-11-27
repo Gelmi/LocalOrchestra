@@ -19,11 +19,13 @@ from localorchestra.models import NodeTelemetry, ReviewVerdict, RunSummary, Sess
 
 logger = logging.getLogger(__name__)
 
+_RUN_ID_LABEL = "orchestrator-run-id"
+
 _TELEMETRY_SHELL = (
     "if ! docker info >/dev/null 2>&1; then exit 2; fi; "
     "ram=$(awk '/MemAvailable:/ {printf \"%d\", $2/1024}' /proc/meminfo); "
     "load=$(cut -d' ' -f1 /proc/loadavg); "
-    "cnt=$(docker ps -q --filter label=orchestrator-run-id | wc -l); "
+    f"cnt=$(docker ps -q --filter label={_RUN_ID_LABEL} | wc -l); "
     "printf 'ORCH_TEL:%s|%s|%s\\n' \"$ram\" \"$load\" \"$cnt\""
 )
 
@@ -240,6 +242,10 @@ class Runner(ABC):
     def cleanup_workdir(self, workdir: str) -> None:
         """Remove the temporary Run directory."""
 
+    @abstractmethod
+    def cleanup_orphaned_containers(self, stale_run_ids: set[str] | None = None) -> list[str]:
+        """Remove orphaned containers tagged with `orchestrator-run-id`. Returns removed IDs."""
+
 
 class DockerRunner(Runner):
     """Manages ephemeral Docker containers for Runs on a Worker Node."""
@@ -410,7 +416,7 @@ class DockerRunner(Runner):
         docker_cmd = [
             "docker", "run", "--rm",
             "--name", container_name,
-            "--label", f"orchestrator-run-id={run_id}",
+            "--label", f"{_RUN_ID_LABEL}={run_id}",
             "--workdir", "/workspace",
             "--env-file", env_file,
             *volume_flags,
@@ -422,12 +428,25 @@ class DockerRunner(Runner):
         try:
             run_result = self._transport.exec(docker_cmd, timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
-            self._transport.exec(["docker", "rm", "-f", container_name], timeout=15)
+            stdout, stderr = "", ""
+            try:
+                logs_result = self._transport.exec(["docker", "logs", container_name], timeout=10)
+                if logs_result.returncode == 0:
+                    stdout, stderr = logs_result.stdout, logs_result.stderr
+            except (OSError, subprocess.SubprocessError) as log_exc:
+                logger.warning("Failed to capture logs for timed-out %s: %s", container_name, log_exc)
+            finally:
+                try:
+                    self._transport.exec(["docker", "rm", "-f", container_name], timeout=15)
+                except (OSError, subprocess.SubprocessError) as rm_exc:
+                    logger.warning("Failed to terminate container %s: %s", container_name, rm_exc)
             return RunnerResult(
                 success=False,
                 error=f"Runner timed out after {timeout_seconds}s",
                 workdir=workdir,
                 repo_dir=repo_dir,
+                stdout=stdout,
+                stderr=stderr,
                 returncode=-1,
             )
 
@@ -486,6 +505,36 @@ class DockerRunner(Runner):
     def cleanup_workdir(self, workdir: str) -> None:
         if workdir:
             self._transport.exec(["rm", "-rf", workdir], timeout=30)
+
+    def cleanup_orphaned_containers(self, stale_run_ids: set[str] | None = None) -> list[str]:
+        if stale_run_ids is not None and not stale_run_ids:
+            return []
+        telemetry = self.get_telemetry()
+        if not telemetry.reachable or not telemetry.docker_ready:
+            return []
+        list_result = self._transport.exec(
+            [
+                "docker", "ps", "-a",
+                "--filter", f"label={_RUN_ID_LABEL}",
+                "--format", f'{{{{.ID}}}}|{{{{.Label "{_RUN_ID_LABEL}"}}}}',
+            ],
+            timeout=15,
+        )
+        if list_result.returncode != 0 or not list_result.stdout.strip():
+            return []
+
+        removed: list[str] = []
+        for line in list_result.stdout.splitlines():
+            if "|" not in line:
+                continue
+            container_id, run_id = (part.strip() for part in line.split("|", 1))
+            if not container_id:
+                continue
+            if stale_run_ids is None or run_id in stale_run_ids:
+                remove_result = self._transport.exec(["docker", "rm", "-f", container_id], timeout=15)
+                if remove_result.returncode == 0:
+                    removed.append(run_id or container_id)
+        return removed
 
 
 def build_runners(configs: list[WorkerNodeConfig]) -> dict[str, Runner]:
@@ -572,6 +621,8 @@ class FakeRunner(Runner):
         self.executions: list[dict] = []
         self.pushed_branches: list[tuple[str, str]] = []
         self.cleaned_workdirs: list[str] = []
+        self.orphaned_containers: set[str] = set()
+        self.cleaned_orphans: list[str] = []
 
     def get_telemetry(self) -> NodeTelemetry:
         return self.telemetry
@@ -667,3 +718,19 @@ class FakeRunner(Runner):
 
     def cleanup_workdir(self, workdir: str) -> None:
         self.cleaned_workdirs.append(workdir)
+
+    def cleanup_orphaned_containers(self, stale_run_ids: set[str] | None = None) -> list[str]:
+        if stale_run_ids is not None and not stale_run_ids:
+            return []
+        if not self.telemetry.reachable or not self.telemetry.docker_ready:
+            return []
+        targets = (
+            set(self.orphaned_containers)
+            if stale_run_ids is None
+            else (self.orphaned_containers & stale_run_ids)
+        )
+        removed = sorted(targets)
+        for run_id in removed:
+            self.orphaned_containers.discard(run_id)
+            self.cleaned_orphans.append(run_id)
+        return removed

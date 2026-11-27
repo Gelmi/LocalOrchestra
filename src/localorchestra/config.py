@@ -104,6 +104,7 @@ class OrchestratorConfig(BaseModel):
     worker_nodes: list[WorkerNodeConfig] = Field(default_factory=list)
 
     db_path: str = "orchestrator.db"
+    log_dir: str = "logs/runs"
 
 
 def _parse_structured_file(path: Path) -> dict | list:

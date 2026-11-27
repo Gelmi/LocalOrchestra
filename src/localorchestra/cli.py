@@ -43,6 +43,7 @@ def run_cli() -> None:
     runners = build_runners(config.worker_nodes)
 
     orchestrator = Orchestrator(config, db, tracker, providers, runners)
+    orchestrator.recover_on_startup()
 
     if args.once:
         runs = orchestrator.tick()

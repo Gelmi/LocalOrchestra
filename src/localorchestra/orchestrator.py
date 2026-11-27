@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
+from pathlib import Path
 from typing import Callable
 
 from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
@@ -89,6 +90,37 @@ class Orchestrator:
         self.runners = runners
         self._daemon_pool: ThreadPoolExecutor | None = None
         self._inflight: list[Future[Run | None]] = []
+
+    def recover_on_startup(self) -> list[Run]:
+        """Abort stale running/queued Runs, remove matching orphaned containers, and release stuck claims."""
+        aborted = self.db.abort_stale_runs()
+        stale_ids = {r.id for r in aborted}
+
+        if stale_ids:
+            for node_name, runner in self.runners.items():
+                try:
+                    removed = runner.cleanup_orphaned_containers(stale_ids)
+                    if removed:
+                        logger.info("Removed %d orphaned container(s) on %s", len(removed), node_name)
+                except Exception as exc:
+                    logger.warning("Orphan cleanup failed on %s: %s", node_name, exc)
+
+        tickets_to_release: set[tuple[str, int]] = set(self.db.get_orphaned_claims())
+        for run in aborted:
+            if self.db.get_pr_lifecycle(run.repo, run.ticket_number) is None:
+                tickets_to_release.add((run.repo, run.ticket_number))
+
+        for repo, ticket_number in tickets_to_release:
+            self.db.release_claim(repo, ticket_number)
+            try:
+                self.tracker.remove_assignee(repo, ticket_number, self.tracker.assignee_name)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to clear assignee on %s#%d during recovery: %s",
+                    repo, ticket_number, exc,
+                )
+
+        return aborted
 
     def tick(self, *, wait: bool = True) -> list[Run]:
         """Poll all repositories fairly, reserve slots, and execute Runs concurrently.
@@ -240,7 +272,21 @@ class Orchestrator:
             logger.info("Run %s succeeded: Draft PR #%d for %s#%d", run_id[:8], pr_number, ticket.repo, ticket.number)
             return self.db.get_run(run_id)
 
-        return self._reserve_and_wrap(ctx, on_success)
+        def on_failure(failed_run: Run | None) -> None:
+            if (
+                failed_run
+                and failed_run.status == RunStatus.FAILED
+                and not self.db.is_provider_cooling(target.provider.name)
+                and self.db.count_failed_runs(ticket.repo, ticket.number, TaskType.IMPLEMENT)
+                >= self.config.max_rework_cycles
+            ):
+                self._escalate_stalled_ticket(
+                    project,
+                    ticket,
+                    f"Implement failed {self.config.max_rework_cycles} times. Last error:\n{failed_run.error}",
+                )
+
+        return self._reserve_and_wrap(ctx, on_success, on_failure=on_failure)
 
     # -- Post-Draft-PR lifecycle (CI -> Review -> Rework -> Ready / Human) ----
 
@@ -324,7 +370,18 @@ class Orchestrator:
 
             return self.db.get_run(run_id)
 
-        return self._reserve_and_wrap(ctx, on_success)
+        def on_failure(failed_run: Run | None) -> None:
+            if (
+                failed_run
+                and failed_run.status == RunStatus.FAILED
+                and not self.db.is_provider_cooling(target.provider.name)
+                and self.db.count_failed_runs(ticket.repo, ticket.number, TaskType.REVIEW)
+                >= self.config.max_rework_cycles
+            ):
+                lifecycle.feedback = f"Cold review failed/timed out {self.config.max_rework_cycles} times: {failed_run.error}"
+                self._escalate_to_human(project, ticket, lifecycle)
+
+        return self._reserve_and_wrap(ctx, on_success, on_failure=on_failure)
 
     def _prepare_rework(
         self, project: ProjectConfig, ticket: Ticket, lifecycle: PrLifecycle
@@ -406,25 +463,27 @@ class Orchestrator:
     ) -> None:
         lifecycle.stage = PrStage.READY_FOR_HUMAN
         self.db.upsert_pr_lifecycle(lifecycle)
+        self._escalate_stalled_ticket(
+            project,
+            ticket,
+            (
+                f"LocalOrchestra stopped after {lifecycle.rework_count} rework cycle(s) on PR #{lifecycle.pr_number} "
+                f"and moved this ticket to `ready-for-human`.\n\nLast feedback:\n{lifecycle.feedback}"
+            ),
+        )
+
+    def _escalate_stalled_ticket(
+        self, project: ProjectConfig, ticket: Ticket, reason: str
+    ) -> None:
         self.tracker.swap_label(
             project.repo,
             ticket.number,
             TicketState.READY_FOR_AGENT,
             TicketState.READY_FOR_HUMAN,
         )
-        self.tracker.add_comment(
-            project.repo,
-            ticket.number,
-            (
-                f"LocalOrchestra stopped after {lifecycle.rework_count} rework cycle(s) on PR #{lifecycle.pr_number} "
-                f"and moved this ticket to `ready-for-human`.\n\nLast feedback:\n{lifecycle.feedback}"
-            ),
-        )
+        self.tracker.add_comment(project.repo, ticket.number, reason)
         self._release_ticket(ticket)
-        logger.warning(
-            "Ticket %s#%d escalated to ready-for-human after %d rework cycles",
-            project.repo, ticket.number, lifecycle.rework_count,
-        )
+        logger.warning("Ticket %s#%d moved to ready-for-human", project.repo, ticket.number)
 
     # -- Shared Run reservation, execution & target selection -----------------
 
@@ -508,6 +567,7 @@ class Orchestrator:
             checkout_existing=ctx.checkout_existing,
             summary_model=ctx.summary_model,
         )
+        self._write_run_log(ctx.run_id, result)
 
         if not result.success or result.summary is None:
             try:
@@ -539,6 +599,23 @@ class Orchestrator:
                     ctx.target.runner.cleanup_workdir(result.workdir)
 
         return result, self.db.get_run(ctx.run_id)
+
+    def _write_run_log(self, run_id: str, result: RunnerResult) -> None:
+        if not self.config.log_dir:
+            return
+        try:
+            log_path = Path(self.config.log_dir) / f"{run_id}.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            parts = [f"returncode={result.returncode}"]
+            if result.error:
+                parts.append(f"error={result.error}")
+            if result.stdout:
+                parts.append(f"--- STDOUT ---\n{result.stdout}")
+            if result.stderr:
+                parts.append(f"--- STDERR ---\n{result.stderr}")
+            log_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+        except OSError as exc:
+            logger.warning("Could not write Run log for %s: %s", run_id[:8], exc)
 
     def _complete_run(
         self, run_id: str, branch: str, pr_number: int, summary_artifact: dict
