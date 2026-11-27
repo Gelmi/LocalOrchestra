@@ -55,13 +55,14 @@ def run_cli() -> None:
         print(f"Dispatched {len(runs)} run(s)")
         return
 
-    # Main polling loop
+    # Main polling loop (non-blocking dispatch every poll_interval_seconds)
     logging.getLogger().info("LocalOrchestra started. Polling every %ds.", config.poll_interval_seconds)
     try:
         while True:
-            orchestrator.tick()
+            orchestrator.tick(wait=False)
             time.sleep(config.poll_interval_seconds)
     except KeyboardInterrupt:
         logging.getLogger().info("Shutting down.")
+        orchestrator.shutdown()
     finally:
         db.close()

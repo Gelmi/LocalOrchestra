@@ -1,4 +1,4 @@
-"""Frontier calculation: select eligible tickets from the Ticket Tracker."""
+"""Frontier calculation with conditional ETag caching."""
 
 from __future__ import annotations
 
@@ -14,15 +14,20 @@ def compute_frontier(
 ) -> list[Ticket]:
     """Return tickets that are ready-for-agent, unblocked, and unclaimed.
 
-    A ticket is in the Frontier when:
-    1. It carries the `ready-for-agent` label
-    2. It has no assignee on the Ticket Tracker
-    3. It has no active claim or queued/running Run in SQLite
-    4. All its `blocked_by` dependencies are closed (open_blockers == 0)
+    Uses conditional ETag polling so `304 Not Modified` avoids re-parsing
+    unchanged repository state while still re-verifying blocker counts.
     """
-    candidates = tracker.list_ready_tickets(repo)
-    frontier: list[Ticket] = []
+    cached_etag, cached_tickets = db.get_repo_poll_cache(repo)
+    poll = tracker.list_ready_tickets_conditional(repo, etag=cached_etag)
 
+    if poll.not_modified:
+        candidates = cached_tickets
+    else:
+        candidates = poll.tickets
+        if poll.etag:
+            db.set_repo_poll_cache(repo, poll.etag, candidates)
+
+    frontier: list[Ticket] = []
     for ticket in candidates:
         if ticket.assignee is not None:
             continue

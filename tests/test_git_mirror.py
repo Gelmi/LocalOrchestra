@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from localorchestra.config import ProjectConfig, WorkerNodeConfig
@@ -191,3 +192,27 @@ def test_create_run_clone_checks_out_existing_pr_branch(tmp_path: Path) -> None:
         assert (Path(repo_dir) / "pr_file.txt").read_text(encoding="utf-8") == "from pr\n"
     finally:
         runner.cleanup_workdir(workdir)
+
+
+def test_concurrent_run_clones_on_same_repo_serialize_mirror_safely(tmp_path: Path) -> None:
+    upstream, _ = _init_upstream_bare_repo(tmp_path)
+    node = WorkerNodeConfig(
+        name="local-lxc",
+        mirror_base=str(tmp_path / "mirrors"),
+        cache_base=str(tmp_path / "caches"),
+    )
+    project = ProjectConfig(repo="Gelmi/DemoRepo", clone_url=str(upstream))
+    runner = DockerRunner(LocalTransport(), node)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(runner.create_run_clone, project, "run-c1", "orch/c1")
+        f2 = pool.submit(runner.create_run_clone, project, "run-c2", "orch/c2")
+        w1, r1 = f1.result()
+        w2, r2 = f2.result()
+
+    try:
+        assert (Path(r1) / "README.md").exists()
+        assert (Path(r2) / "README.md").exists()
+    finally:
+        runner.cleanup_workdir(w1)
+        runner.cleanup_workdir(w2)

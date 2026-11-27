@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -112,6 +113,16 @@ class DockerRunner(Runner):
     def __init__(self, transport: Transport, node_config: WorkerNodeConfig) -> None:
         self._transport = transport
         self._node = node_config
+        self._locks_guard = threading.Lock()
+        self._mirror_locks: dict[str, threading.Lock] = {}
+
+    def _get_mirror_lock(self, mirror_path: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._mirror_locks.get(mirror_path)
+            if lock is None:
+                lock = threading.Lock()
+                self._mirror_locks[mirror_path] = lock
+            return lock
 
     @staticmethod
     def _clone_source(project: ProjectConfig) -> str:
@@ -121,23 +132,24 @@ class DockerRunner(Runner):
         mirror_path = f"{self._node.mirror_base}/{project.repo}.git"
         clone_source = self._clone_source(project)
 
-        check = self._transport.exec(["test", "-d", mirror_path])
-        if check.returncode != 0:
-            parent = str(Path(mirror_path).parent)
-            self._transport.exec(["mkdir", "-p", parent])
-            res = self._transport.exec(
-                ["git", "clone", "--mirror", clone_source, mirror_path],
-                timeout=120,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"git clone --mirror failed: {res.stderr}")
-        else:
-            res = self._transport.exec(
-                ["git", "-C", mirror_path, "remote", "update", "--prune"],
-                timeout=60,
-            )
-            if res.returncode != 0:
-                raise RuntimeError(f"git remote update failed: {res.stderr}")
+        with self._get_mirror_lock(mirror_path):
+            check = self._transport.exec(["test", "-d", mirror_path])
+            if check.returncode != 0:
+                parent = str(Path(mirror_path).parent)
+                self._transport.exec(["mkdir", "-p", parent])
+                res = self._transport.exec(
+                    ["git", "clone", "--mirror", clone_source, mirror_path],
+                    timeout=120,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"git clone --mirror failed: {res.stderr}")
+            else:
+                res = self._transport.exec(
+                    ["git", "-C", mirror_path, "remote", "update", "--prune"],
+                    timeout=60,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"git remote update failed: {res.stderr}")
 
         return mirror_path
 

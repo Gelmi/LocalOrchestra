@@ -102,6 +102,14 @@ class CiCheckResult(BaseModel):
     details: str = ""
 
 
+class PollResult(BaseModel):
+    """Conditional polling result from the Ticket Tracker."""
+
+    not_modified: bool = False
+    etag: str | None = None
+    tickets: list[Ticket] = Field(default_factory=list)
+
+
 class PrLifecycle(BaseModel):
     """Persisted post-Draft-PR state for one ticket."""
 

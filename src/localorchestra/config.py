@@ -63,12 +63,14 @@ class OrchestratorConfig(BaseModel):
     """Top-level configuration."""
 
     poll_interval_seconds: int = 60
+    max_concurrent_runs: int = 4
     implement_timeout_seconds: int = 1800
     review_timeout_seconds: int = 600
     max_rework_cycles: int = 3
     universal_docker_image: str = "localorchestra-runner:latest"
     task_preferences: dict[TaskType, list[str]] = Field(default_factory=dict)
 
+    projects_file: str | None = None
     projects: list[ProjectConfig] = Field(default_factory=list)
     providers: list[ProviderConfig] = Field(default_factory=list)
     worker_nodes: list[WorkerNodeConfig] = Field(default_factory=list)
@@ -76,11 +78,25 @@ class OrchestratorConfig(BaseModel):
     db_path: str = "orchestrator.db"
 
 
-def load_config(path: Path) -> OrchestratorConfig:
-    """Load configuration from a YAML or JSON file."""
+def _parse_structured_file(path: Path) -> dict | list:
     text = path.read_text(encoding="utf-8")
     if path.suffix in (".yaml", ".yml"):
-        data = yaml.safe_load(text) or {}
-    else:
-        data = json.loads(text)
-    return OrchestratorConfig.model_validate(data)
+        return yaml.safe_load(text) or {}
+    return json.loads(text)
+
+
+def load_config(path: Path) -> OrchestratorConfig:
+    """Load configuration from a YAML or JSON file, including optional projects_file."""
+    data = _parse_structured_file(path)
+    assert isinstance(data, dict)
+    config = OrchestratorConfig.model_validate(data)
+    if config.projects_file:
+        reg_path = Path(config.projects_file)
+        if not reg_path.is_absolute():
+            reg_path = path.parent / reg_path
+        reg_data = _parse_structured_file(reg_path)
+        assert isinstance(reg_data, dict)
+        extra = [ProjectConfig.model_validate(item) for item in reg_data.get("projects", [])]
+        existing = {p.repo for p in config.projects}
+        config.projects.extend(p for p in extra if p.repo not in existing)
+    return config
