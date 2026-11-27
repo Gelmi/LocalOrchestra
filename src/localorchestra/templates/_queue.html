@@ -20,7 +20,7 @@
 {% if ready_for_human %}
 <h3>Ready for Human</h3>
 <table>
-  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th></tr></thead>
+  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th><th>Action</th></tr></thead>
   <tbody>
   {% for item in ready_for_human %}
     <tr>
@@ -28,6 +28,13 @@
       <td>{% if item.pr_url %}<a href="{{ item.pr_url }}" target="_blank">PR #{{ item.pr_number }}</a>{% else %}-{% endif %}</td>
       <td><span class="badge err">ready-for-human</span></td>
       <td>{{ item.rework_count }}</td>
+      <td>
+        <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
+          <input type="hidden" name="repo" value="{{ item.repo }}">
+          <input type="hidden" name="ticket_number" value="{{ item.ticket_number }}">
+          <button class="btn" type="submit">Requeue</button>
+        </form>
+      </td>
     </tr>
   {% endfor %}
   </tbody>
@@ -37,13 +44,20 @@
 {% if active_tickets or in_progress_prs %}
 <h3>Active</h3>
 <table>
-  <thead><tr><th>Ticket</th><th>Details</th><th>State</th></tr></thead>
+  <thead><tr><th>Ticket</th><th>Details</th><th>State</th><th>Action</th></tr></thead>
   <tbody>
   {% for item in active_tickets %}
     <tr>
       <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
       <td>{{ item.title }}</td>
       <td><span class="badge info">active</span></td>
+      <td>
+        <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
+          <input type="hidden" name="repo" value="{{ item.repo }}">
+          <input type="hidden" name="ticket_number" value="{{ item.number }}">
+          <button class="btn" type="submit">Requeue</button>
+        </form>
+      </td>
     </tr>
   {% endfor %}
   {% for lc in in_progress_prs %}
@@ -51,6 +65,13 @@
       <td><a href="{{ lc.issue_url }}" target="_blank">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
       <td><a href="{{ lc.pr_url }}" target="_blank">PR #{{ lc.pr_number }}</a> (rework {{ lc.rework_count }})</td>
       <td><span class="badge info">{{ lc.stage }}</span></td>
+      <td>
+        <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
+          <input type="hidden" name="repo" value="{{ lc.repo }}">
+          <input type="hidden" name="ticket_number" value="{{ lc.ticket_number }}">
+          <button class="btn" type="submit">Requeue</button>
+        </form>
+      </td>
     </tr>
   {% endfor %}
   </tbody>

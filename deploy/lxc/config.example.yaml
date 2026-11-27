@@ -1,0 +1,53 @@
+poll_interval_seconds: 60
+max_concurrent_runs: 4
+implement_timeout_seconds: 1800
+review_timeout_seconds: 600
+max_rework_cycles: 3
+universal_docker_image: localorchestra-runner:latest
+
+projects_file: projects.yaml
+
+task_preferences:
+  implement: ["claude", "agy-gemini", "codex"]
+  review: ["agy-gemini", "claude", "codex"]
+  rework: ["codex", "claude", "agy-gemini"]
+
+providers:
+  - name: claude
+    cli_command: claude
+    max_concurrent: 1
+    cooldown_seconds: 1800
+  - name: agy-gemini
+    cli_command: agy
+    effort: high
+    max_concurrent: 1
+    cooldown_seconds: 1800
+    session_dir: ~/.gemini
+  - name: codex
+    cli_command: codex
+    max_concurrent: 1
+  - name: opencode
+    cli_command: opencode
+    max_concurrent: 1
+
+worker_nodes:
+  - name: workstation
+    transport: ssh
+    address: 192.168.1.50
+    tailscale_address: 100.64.0.10
+    ssh_user: gelmi
+    priority: 1
+    max_concurrent: 3
+    min_free_ram_mb: 4096
+    max_load_avg: 6.0
+  - name: local-lxc
+    transport: local
+    priority: 20
+    max_concurrent: 1
+    min_free_ram_mb: 1024
+
+db_path: /var/lib/localorchestra/orchestrator.db
+log_dir: /var/lib/localorchestra/logs/runs
+dashboard_enabled: true
+dashboard_bind: 0.0.0.0
+dashboard_port: 8420

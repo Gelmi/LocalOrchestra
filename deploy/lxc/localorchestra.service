@@ -1,0 +1,17 @@
+[Unit]
+Description=LocalOrchestra Autonomous Issue-to-PR Orchestrator
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orchestrator
+Group=orchestrator
+WorkingDirectory=/opt/localorchestra
+EnvironmentFile=-/etc/localorchestra/env
+ExecStart=/usr/local/bin/uv run --no-sync localorchestra --config /etc/localorchestra/config.yaml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 {% if runs %}
 <table>
   <thead>
-    <tr><th>Run</th><th>Ticket</th><th>Task</th><th>Provider</th><th>Worker Node</th><th>Duration</th><th>Status</th><th>PR</th><th>Logs</th></tr>
+    <tr><th>Run</th><th>Ticket</th><th>Task</th><th>Provider</th><th>Worker Node</th><th>Duration</th><th>Status</th><th>PR</th><th>Logs</th><th>Action</th></tr>
   </thead>
   <tbody>
   {% for run in runs %}
@@ -24,6 +24,13 @@
       </td>
       <td>{% if run.pr_url %}<a href="{{ run.pr_url }}" target="_blank">#{{ run.pr_number }}</a>{% else %}-{% endif %}</td>
       <td><a href="/runs/{{ run.id }}/log">view</a></td>
+      <td>
+        {% if run.is_active %}
+          <button class="btn btn-danger" hx-post="/controls/runs/{{ run.id }}/cancel" hx-target="#runs-panel" hx-swap="innerHTML">Cancel</button>
+        {% else %}
+          -
+        {% endif %}
+      </td>
     </tr>
   {% endfor %}
   </tbody>

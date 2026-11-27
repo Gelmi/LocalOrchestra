@@ -112,16 +112,49 @@ class Orchestrator:
                 tickets_to_release.add((run.repo, run.ticket_number))
 
         for repo, ticket_number in tickets_to_release:
-            self.db.release_claim(repo, ticket_number)
-            try:
-                self.tracker.remove_assignee(repo, ticket_number, self.tracker.assignee_name)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to clear assignee on %s#%d during recovery: %s",
-                    repo, ticket_number, exc,
-                )
+            self._release_ticket_claim(repo, ticket_number)
 
         return aborted
+
+    def cancel_run(self, run_id: str) -> Run | None:
+        """Stop an active Run's container on its Worker Node and mark it aborted."""
+        run = self.db.get_run(run_id)
+        if run is None or run.status not in (RunStatus.QUEUED, RunStatus.RUNNING):
+            return run
+
+        self.db.update_run_status(run.id, RunStatus.ABORTED, error="cancelled from dashboard")
+        runner = self.runners.get(run.worker_node)
+        if runner is not None:
+            try:
+                runner.cleanup_orphaned_containers({run.id})
+            except Exception as exc:
+                logger.warning("Failed to stop container for Run %s: %s", run.id[:8], exc)
+
+        if self.db.get_pr_lifecycle(run.repo, run.ticket_number) is None:
+            self._release_ticket_claim(run.repo, run.ticket_number)
+        return self.db.get_run(run.id)
+
+    def requeue_ticket(self, repo: str, ticket_number: int) -> bool:
+        """Return an escalated or stuck ticket back to the Frontier."""
+        self.db.clear_escalated_ticket(repo, ticket_number)
+        self.db.reset_failed_runs(repo, ticket_number)
+        self._release_ticket_claim(repo, ticket_number)
+        lifecycle = self.db.get_pr_lifecycle(repo, ticket_number)
+        if lifecycle is not None:
+            if lifecycle.stage == PrStage.READY_FOR_HUMAN:
+                lifecycle.stage = PrStage.NEEDS_REWORK
+                lifecycle.rework_count = 0
+                lifecycle.tried_providers = []
+                self.db.upsert_pr_lifecycle(lifecycle)
+            elif lifecycle.stage != PrStage.COMPLETED:
+                self.db.delete_pr_lifecycle(repo, ticket_number)
+
+        ticket = self.tracker.get_ticket(repo, ticket_number)
+        if ticket is not None and TicketState.READY_FOR_HUMAN.value in ticket.labels:
+            self.tracker.swap_label(
+                repo, ticket_number, TicketState.READY_FOR_HUMAN, TicketState.READY_FOR_AGENT
+            )
+        return True
 
     def tick(self, *, wait: bool = True) -> list[Run]:
         """Poll all repositories fairly, reserve slots, and execute Runs concurrently.
@@ -131,6 +164,9 @@ class Orchestrator:
         submits Runs to a background pool without blocking the next poll interval.
         """
         self._prune_finished_futures()
+        if self.db.is_paused():
+            logger.info("Orchestrator is paused; skipping new Run dispatch")
+            return []
         prepared = self._collect_and_prepare()
 
         if not prepared:
@@ -515,7 +551,7 @@ class Orchestrator:
             try:
                 result, failed_run = self._execute_reserved_run(ctx)
                 if result is None:
-                    if on_failure:
+                    if on_failure and (failed_run is None or failed_run.status != RunStatus.ABORTED):
                         on_failure(failed_run)
                     return failed_run
                 return on_success(result)
@@ -582,6 +618,12 @@ class Orchestrator:
             summary_model=ctx.summary_model,
         )
         self._write_run_log(ctx.run_id, result)
+
+        current_run = self.db.get_run(ctx.run_id)
+        if current_run is not None and current_run.status == RunStatus.ABORTED:
+            if result.workdir:
+                ctx.target.runner.cleanup_workdir(result.workdir)
+            return None, current_run
 
         if not result.success or result.summary is None:
             try:
@@ -760,11 +802,14 @@ class Orchestrator:
         return None, None
 
     def _release_ticket(self, ticket: Ticket) -> None:
-        self.db.release_claim(ticket.repo, ticket.number)
+        self._release_ticket_claim(ticket.repo, ticket.number)
+
+    def _release_ticket_claim(self, repo: str, ticket_number: int) -> None:
+        self.db.release_claim(repo, ticket_number)
         try:
-            self.tracker.remove_assignee(ticket.repo, ticket.number, self.tracker.assignee_name)
-        except Exception:
-            pass
+            self.tracker.remove_assignee(repo, ticket_number, self.tracker.assignee_name)
+        except Exception as exc:
+            logger.warning("Failed to clear assignee on %s#%d: %s", repo, ticket_number, exc)
 
 
 def _extract_provider_override(ticket: Ticket) -> str | None:

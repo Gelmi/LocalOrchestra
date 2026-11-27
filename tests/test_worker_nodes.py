@@ -213,7 +213,7 @@ def test_ssh_transport_command_shaping_telemetry_and_remote_session_isolation() 
             provider_env={},
             docker_image="localorchestra-runner:latest",
             timeout_seconds=600,
-            session_mount=SessionMount(node_dir="~/.gemini", container_dir="/root/.gemini"),
+            session_mount=SessionMount(node_dir="~/.gemini", container_dir="/home/runner/.gemini"),
         )
 
     assert res.success is True

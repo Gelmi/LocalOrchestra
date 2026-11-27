@@ -55,7 +55,7 @@ def run_cli() -> None:
         return
 
     if config.dashboard_enabled:
-        app = create_dashboard_app(config, db, runners)
+        app = create_dashboard_app(config, db, runners, orchestrator=orchestrator)
         server = uvicorn.Server(
             uvicorn.Config(
                 app,

@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS escalated_tickets (
     escalated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     PRIMARY KEY (repo, ticket_number)
 );
+
+CREATE TABLE IF NOT EXISTS orchestrator_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -251,15 +256,27 @@ class Database:
             return [(row["repo"], int(row["ticket_number"])) for row in rows]
 
     def count_failed_runs(self, repo: str, ticket_number: int, task: TaskType) -> int:
-        """Return number of failed Runs for a ticket/task (excluding rate-limit/abort)."""
+        """Return number of failed Runs for a ticket/task (excluding rate-limit/requeued)."""
         with self._lock:
             row = self._conn.execute(
                 """SELECT COUNT(*) FROM runs
                    WHERE repo = ? AND ticket_number = ? AND task = ? AND status = ?
-                     AND (error IS NULL OR error NOT LIKE '%rate limit%')""",
+                     AND (error IS NULL OR (error NOT LIKE '%rate limit%' AND error NOT LIKE '[requeued]%'))""",
                 (repo, ticket_number, task.value, RunStatus.FAILED.value),
             ).fetchone()
             return int(row[0])
+
+    def reset_failed_runs(self, repo: str, ticket_number: int) -> None:
+        """Mark prior failed Runs as requeued so escalation counters start fresh."""
+        with self._lock:
+            self._conn.execute(
+                """UPDATE runs
+                   SET error = '[requeued] ' || COALESCE(error, '')
+                   WHERE repo = ? AND ticket_number = ? AND status = ?
+                     AND (error IS NULL OR error NOT LIKE '[requeued]%')""",
+                (repo, ticket_number, RunStatus.FAILED.value),
+            )
+            self._conn.commit()
 
     def count_active_runs_on_node(self, worker_node: str) -> int:
         return self._count_active_runs("worker_node", worker_node)
@@ -416,6 +433,39 @@ class Database:
                 "SELECT repo, ticket_number, title, reason, escalated_at FROM escalated_tickets ORDER BY escalated_at DESC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def clear_escalated_ticket(self, repo: str, ticket_number: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM escalated_tickets WHERE repo = ? AND ticket_number = ?",
+                (repo, ticket_number),
+            )
+            self._conn.commit()
+
+    def delete_pr_lifecycle(self, repo: str, ticket_number: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM pr_lifecycles WHERE repo = ? AND ticket_number = ?",
+                (repo, ticket_number),
+            )
+            self._conn.commit()
+
+    # -- Orchestrator global state (pause/resume) -----------------------------
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM orchestrator_state WHERE key = 'paused'"
+            ).fetchone()
+            return row is not None and row["value"] == "1"
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO orchestrator_state (key, value) VALUES ('paused', ?)",
+                ("1" if paused else "0",),
+            )
+            self._conn.commit()
 
 
 def _now_str() -> str:
