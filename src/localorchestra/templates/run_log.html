@@ -1,0 +1,9 @@
+{% extends "_base.html" %}
+{% block title %}Run {{ run.short_id }} Log — LocalOrchestra{% endblock %}
+{% block body %}
+  <p><a href="/">&larr; Back to Dashboard</a></p>
+  <h1>Run {{ run.short_id }} ({{ run.repo }}#{{ run.ticket_number }} &mdash; {{ run.task }} via {{ run.provider }})</h1>
+  <div id="log-container" hx-get="/partials/runs/{{ run.id }}/log" hx-trigger="{{ 'every 2s' if run.is_active else 'none' }}" hx-swap="innerHTML">
+    {% include "_log_body.html" %}
+  </div>
+{% endblock %}

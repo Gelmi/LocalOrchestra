@@ -1,0 +1,18 @@
+{% extends "_base.html" %}
+{% block body %}
+  <h1>LocalOrchestra — Live Observability</h1>
+  <div class="grid">
+    <section class="card" id="nodes-panel" hx-get="/partials/nodes" hx-trigger="every 5s" hx-swap="innerHTML">
+      {% include "_nodes.html" %}
+    </section>
+    <section class="card" id="providers-panel" hx-get="/partials/providers" hx-trigger="every 5s" hx-swap="innerHTML">
+      {% include "_providers.html" %}
+    </section>
+  </div>
+  <section class="card" style="margin-bottom: 1rem;" id="queue-panel" hx-get="/partials/queue" hx-trigger="every 5s" hx-swap="innerHTML">
+    {% include "_queue.html" %}
+  </section>
+  <section class="card" id="runs-panel" hx-get="/partials/runs" hx-trigger="every 5s" hx-swap="innerHTML">
+    {% include "_runs.html" %}
+  </section>
+{% endblock %}

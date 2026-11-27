@@ -20,14 +20,11 @@ def compute_frontier(
     cached_etag, cached_tickets = db.get_repo_poll_cache(repo)
     poll = tracker.list_ready_tickets_conditional(repo, etag=cached_etag)
 
-    if poll.not_modified:
-        candidates = cached_tickets
-    else:
-        candidates = poll.tickets
-        if poll.etag:
-            db.set_repo_poll_cache(repo, poll.etag, candidates)
+    active_etag = cached_etag if poll.not_modified else poll.etag
+    candidates = cached_tickets if poll.not_modified else poll.tickets
 
     frontier: list[Ticket] = []
+    blockers_changed = False
     for ticket in candidates:
         if ticket.assignee is not None:
             continue
@@ -36,10 +33,16 @@ def compute_frontier(
         lifecycle = db.get_pr_lifecycle(repo, ticket.number)
         if lifecycle is not None and lifecycle.stage != PrStage.READY_FOR_HUMAN:
             continue
-        if tracker.get_open_blocker_count(repo, ticket.number) > 0:
+        blocker_count = tracker.get_open_blocker_count(repo, ticket.number)
+        if ticket.open_blockers != blocker_count:
+            ticket.open_blockers = blocker_count
+            blockers_changed = True
+        if blocker_count > 0:
             continue
 
-        ticket.open_blockers = 0
         frontier.append(ticket)
+
+    if active_etag and (not poll.not_modified or blockers_changed):
+        db.set_repo_poll_cache(repo, active_etag, candidates)
 
     return frontier

@@ -1,0 +1,24 @@
+<h2>Providers &amp; Circuit Breaker</h2>
+<table>
+  <thead>
+    <tr><th>Provider</th><th>Model</th><th>Slots</th><th>Circuit Breaker</th></tr>
+  </thead>
+  <tbody>
+  {% for p in providers %}
+    <tr>
+      <td>{{ p.name }}</td>
+      <td>{{ p.model }}</td>
+      <td>{{ p.active_slots }}/{{ p.max_concurrent }}</td>
+      <td>
+        {% if not p.enabled %}
+          <span class="badge warn">disabled</span>
+        {% elif p.cooling %}
+          <span class="badge err">cooling ({{ p.cooldown_remaining }})</span>
+        {% else %}
+          <span class="badge ok">available</span>
+        {% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>

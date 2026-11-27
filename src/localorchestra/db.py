@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS repo_etags (
     tickets_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS escalated_tickets (
+    repo TEXT NOT NULL,
+    ticket_number INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    escalated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (repo, ticket_number)
+);
 """
 
 
@@ -187,6 +196,14 @@ class Database:
             row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             return _row_to_run(row) if row else None
 
+    def list_recent_runs(self, limit: int = 50) -> list[Run]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_row_to_run(r) for r in rows]
+
     def has_active_run(self, repo: str, ticket_number: int) -> bool:
         with self._lock:
             row = self._conn.execute(
@@ -270,16 +287,9 @@ class Database:
 
     def get_cooldown(self, provider: str) -> datetime | None:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT until FROM provider_cooldowns WHERE provider = ?", (provider,)
-            ).fetchone()
-            if row is None:
-                return None
-            until = datetime.fromisoformat(row["until"])
-            if until <= datetime.now(timezone.utc):
-                self.clear_cooldown(provider)
-                return None
-            return until
+            active = self.list_cooldowns()
+            entry = active.get(provider)
+            return entry[0] if entry else None
 
     def clear_cooldown(self, provider: str) -> None:
         with self._lock:
@@ -290,6 +300,27 @@ class Database:
 
     def is_provider_cooling(self, provider: str) -> bool:
         return self.get_cooldown(provider) is not None
+
+    def list_cooldowns(self) -> dict[str, tuple[datetime, str]]:
+        """Return active cooldowns mapping provider -> (until, reason), pruning expired ones."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT provider, until, reason FROM provider_cooldowns"
+            ).fetchall()
+            now = datetime.now(timezone.utc)
+            active: dict[str, tuple[datetime, str]] = {}
+            expired: list[str] = []
+            for row in rows:
+                until = datetime.fromisoformat(row["until"])
+                if until <= now:
+                    expired.append(row["provider"])
+                else:
+                    active[row["provider"]] = (until, row["reason"] or "")
+            for provider in expired:
+                self._conn.execute("DELETE FROM provider_cooldowns WHERE provider = ?", (provider,))
+            if expired:
+                self._conn.commit()
+            return active
 
     # -- PR lifecycles --------------------------------------------------------
 
@@ -331,6 +362,14 @@ class Database:
             ).fetchall()
             return [_row_to_pr_lifecycle(r) for r in rows]
 
+    def list_all_pr_lifecycles(self, limit: int = 100) -> list[PrLifecycle]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pr_lifecycles ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_row_to_pr_lifecycle(r) for r in rows]
+
     # -- Conditional polling ETag cache ---------------------------------------
 
     def get_repo_poll_cache(self, repo: str) -> tuple[str | None, list[Ticket]]:
@@ -343,6 +382,14 @@ class Database:
             raw_list = json.loads(row["tickets_json"])
             return row["etag"], [Ticket.model_validate(item) for item in raw_list]
 
+    def get_cached_tickets_by_repo(self) -> dict[str, list[Ticket]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT repo, tickets_json FROM repo_etags").fetchall()
+            return {
+                row["repo"]: [Ticket.model_validate(item) for item in json.loads(row["tickets_json"])]
+                for row in rows
+            }
+
     def set_repo_poll_cache(self, repo: str, etag: str, tickets: list[Ticket]) -> None:
         with self._lock:
             self._conn.execute(
@@ -350,6 +397,25 @@ class Database:
                 (repo, etag, json.dumps([t.model_dump() for t in tickets]), _now_str()),
             )
             self._conn.commit()
+
+    # -- Escalated tickets (ready-for-human without PR) -----------------------
+
+    def record_escalated_ticket(
+        self, repo: str, ticket_number: int, title: str, reason: str
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO escalated_tickets (repo, ticket_number, title, reason, escalated_at) VALUES (?, ?, ?, ?, ?)",
+                (repo, ticket_number, title, reason, _now_str()),
+            )
+            self._conn.commit()
+
+    def list_escalated_tickets(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT repo, ticket_number, title, reason, escalated_at FROM escalated_tickets ORDER BY escalated_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
 
 
 def _now_str() -> str:
