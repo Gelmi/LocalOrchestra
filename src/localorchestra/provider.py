@@ -134,7 +134,7 @@ class ProviderAdapter(ABC):
         if not container_dir:
             return None
         return SessionMount(
-            node_dir=str(Path(session_dir).expanduser()),
+            node_dir=session_dir,
             container_dir=container_dir,
         )
 

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
-
-from localorchestra.models import TaskType
+from localorchestra.models import NodeTelemetry, TaskType
 
 
 class ProjectConfig(BaseModel):
@@ -52,8 +52,9 @@ class WorkerNodeConfig(BaseModel):
     """A physical or virtual environment (such as the Proxmox LXC) that hosts Runners."""
 
     name: str
-    transport: str = "local"  # "local" or "ssh"
-    address: str | None = None  # LAN IP/DNS or Tailscale address for SSH
+    transport: Literal["local", "ssh"] = "local"
+    address: str | None = None  # LAN IP/DNS (or Tailscale address) for SSH
+    tailscale_address: str | None = None  # optional fallback Tailscale address
     ssh_user: str | None = None
     ssh_port: int = 22
     ssh_key_path: str | None = None
@@ -67,9 +68,23 @@ class WorkerNodeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_ssh_address(self) -> WorkerNodeConfig:
-        if self.transport == "ssh" and not self.address:
-            raise ValueError(f"WorkerNodeConfig '{self.name}' with transport='ssh' requires 'address'")
+        if self.transport == "ssh" and not (self.address or self.tailscale_address):
+            raise ValueError(
+                f"WorkerNodeConfig '{self.name}' with transport='ssh' requires 'address' or 'tailscale_address'"
+            )
         return self
+
+    def can_accept(self, telemetry: NodeTelemetry) -> bool:
+        """Return True if live telemetry satisfies this Worker Node's capacity gates."""
+        if not telemetry.reachable or not telemetry.docker_ready:
+            return False
+        if telemetry.free_ram_mb < self.min_free_ram_mb:
+            return False
+        if self.max_load_avg is not None and telemetry.load_avg_1m > self.max_load_avg:
+            return False
+        if telemetry.active_containers >= self.max_concurrent:
+            return False
+        return True
 
 
 class OrchestratorConfig(BaseModel):

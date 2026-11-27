@@ -99,6 +99,7 @@ class NodeTelemetry(BaseModel):
     """Live health snapshot from a Worker Node."""
 
     reachable: bool = True
+    docker_ready: bool = True
     free_ram_mb: int = 0
     load_avg_1m: float = 0.0
     active_containers: int = 0

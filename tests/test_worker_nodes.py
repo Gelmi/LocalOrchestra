@@ -144,19 +144,35 @@ def test_node_selection_skips_low_ram_high_load_and_saturated_containers() -> No
 
 
 def test_ssh_transport_command_shaping_telemetry_and_remote_session_isolation() -> None:
-    transport = SshTransport("192.168.1.50", user="gelmi", port=2222, key_path="~/.ssh/id_ed25519")
+    transport = SshTransport(
+        "192.168.1.50",
+        fallback_address="100.64.0.10",
+        user="gelmi",
+        port=2222,
+        key_path="~/.ssh/id_ed25519",
+    )
 
-    # Verify telemetry parser
-    parsed = _parse_telemetry_line("12288|1.25|2\n")
-    assert parsed == NodeTelemetry(reachable=True, free_ram_mb=12288, load_avg_1m=1.25, active_containers=2)
+    # Verify telemetry parser with valid marker & malformed MOTD banner -> unreachable
+    parsed = _parse_telemetry_line("Welcome banner\nORCH_TEL:12288|1.25|2\n")
+    assert parsed == NodeTelemetry(
+        reachable=True, docker_ready=True, free_ram_mb=12288, load_avg_1m=1.25, active_containers=2
+    )
+    malformed = _parse_telemetry_line("MOTD without telemetry marker\n")
+    assert malformed.reachable is False
 
-    # Verify SSH exec builds expected non-interactive SSH command & returns unreachable on timeout
-    with patch("subprocess.run") as mock_run:
-        mock_run.side_effect = subprocess.TimeoutExpired(["ssh"], 10)
+    # Verify fallback to Tailscale when LAN times out
+    def lan_timeout_tailscale_ok(cmd: list[str], **kwargs):
+        if "gelmi@192.168.1.50" in cmd:
+            raise subprocess.TimeoutExpired(cmd, 10)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ORCH_TEL:8192|0.5|1\n", stderr="")
+
+    with patch("subprocess.run", side_effect=lan_timeout_tailscale_ok):
         tel = transport.get_telemetry()
-        assert tel.reachable is False
+        assert tel.reachable is True
+        assert tel.free_ram_mb == 8192
+        assert tel.active_containers == 1
 
-    # Verify remote Worker Node creates mirror, clones locally, and snapshots local session via SSH (no network session copy)
+    # Verify remote Worker Node creates mirror, clones locally, and expands ~/ remotely via $HOME
     calls: list[list[str]] = []
 
     def fake_ssh_run(cmd: list[str], **kwargs):
@@ -181,7 +197,7 @@ def test_ssh_transport_command_shaping_telemetry_and_remote_session_isolation() 
         mirror_base="/srv/orch/repos",
         cache_base="/srv/orch/caches",
         provider_credentials={
-            "agy-gemini": ProviderCredentialsConfig(session_dir="/home/gelmi/.gemini")
+            "agy-gemini": ProviderCredentialsConfig(session_dir="~/.gemini")
         },
     )
     runner = DockerRunner(transport, node_cfg)
@@ -197,10 +213,10 @@ def test_ssh_transport_command_shaping_telemetry_and_remote_session_isolation() 
             provider_env={},
             docker_image="localorchestra-runner:latest",
             timeout_seconds=600,
-            session_mount=SessionMount(node_dir="/home/gelmi/.gemini", container_dir="/root/.gemini"),
+            session_mount=SessionMount(node_dir="~/.gemini", container_dir="/root/.gemini"),
         )
 
     assert res.success is True
-    assert any("BatchMode=yes" in c and "gelmi@192.168.1.50" in c for c in calls)
-    # cp -a runs over SSH on the remote node itself (no scp of session dir across network)
-    assert any("cp -a /home/gelmi/.gemini /tmp/orch-ssh-1/session" in c[-1] for c in calls)
+    assert any("BatchMode=yes" in c for c in calls)
+    # ~/ expands via "$HOME"/.gemini inside remote sh -lc (never Orchestrator's local $HOME)
+    assert any('"$HOME"/.gemini' in c[-1] and "cp -a" in c[-1] for c in calls)

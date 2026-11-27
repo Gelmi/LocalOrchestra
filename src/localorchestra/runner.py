@@ -20,9 +20,11 @@ from localorchestra.models import NodeTelemetry, ReviewVerdict, RunSummary, Sess
 logger = logging.getLogger(__name__)
 
 _TELEMETRY_SHELL = (
-    "awk '/MemAvailable:/ {printf \"%d\", $2/1024}' /proc/meminfo; echo -n '|'; "
-    "cut -d' ' -f1 /proc/loadavg; echo -n '|'; "
-    "docker ps -q --filter label=orchestrator-run-id 2>/dev/null | wc -l"
+    "if ! docker info >/dev/null 2>&1; then exit 2; fi; "
+    "ram=$(awk '/MemAvailable:/ {printf \"%d\", $2/1024}' /proc/meminfo); "
+    "load=$(cut -d' ' -f1 /proc/loadavg); "
+    "cnt=$(docker ps -q --filter label=orchestrator-run-id | wc -l); "
+    "printf 'ORCH_TEL:%s|%s|%s\\n' \"$ram\" \"$load\" \"$cnt\""
 )
 
 
@@ -70,6 +72,7 @@ class LocalTransport(Transport):
 
         load_1m = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
         active = 0
+        docker_ready = False
         try:
             res = subprocess.run(
                 ["docker", "ps", "-q", "--filter", "label=orchestrator-run-id"],
@@ -78,12 +81,14 @@ class LocalTransport(Transport):
                 timeout=5,
             )
             if res.returncode == 0:
+                docker_ready = True
                 active = len([ln for ln in res.stdout.splitlines() if ln.strip()])
         except (OSError, subprocess.SubprocessError):
             pass
 
         return NodeTelemetry(
             reachable=True,
+            docker_ready=docker_ready,
             free_ram_mb=free_mb,
             load_avg_1m=load_1m,
             active_containers=active,
@@ -97,18 +102,21 @@ class SshTransport(Transport):
         self,
         address: str,
         *,
+        fallback_address: str | None = None,
         user: str | None = None,
         port: int = 22,
         key_path: str | None = None,
         connect_timeout: int = 5,
     ) -> None:
-        self._address = address
+        self._addresses = [a for a in (address, fallback_address) if a]
+        self._active_address = self._addresses[0]
         self._user = user
         self._port = port
         self._key_path = key_path
         self._connect_timeout = connect_timeout
 
-    def _base_ssh_cmd(self) -> list[str]:
+    def _base_ssh_cmd(self, address: str | None = None) -> list[str]:
+        addr = address or self._active_address
         cmd = [
             "ssh",
             "-o", "BatchMode=yes",
@@ -117,7 +125,7 @@ class SshTransport(Transport):
         ]
         if self._key_path:
             cmd.extend(["-i", str(Path(self._key_path).expanduser())])
-        target = f"{self._user}@{self._address}" if self._user else self._address
+        target = f"{self._user}@{addr}" if self._user else addr
         cmd.append(target)
         return cmd
 
@@ -137,31 +145,35 @@ class SshTransport(Transport):
         subprocess.run(ssh_cmd, input=content, capture_output=True, text=True, check=True, timeout=30)
 
     def get_telemetry(self) -> NodeTelemetry:
-        try:
-            res = self.exec(["sh", "-c", _TELEMETRY_SHELL], timeout=self._connect_timeout + 5)
-        except (OSError, subprocess.SubprocessError):
-            return NodeTelemetry(reachable=False)
-        if res.returncode != 0:
-            return NodeTelemetry(reachable=False)
-        return _parse_telemetry_line(res.stdout)
+        for addr in self._addresses:
+            self._active_address = addr
+            try:
+                res = self.exec(["sh", "-c", _TELEMETRY_SHELL], timeout=self._connect_timeout + 5)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode == 2:
+                return NodeTelemetry(reachable=True, docker_ready=False)
+            if res.returncode == 0:
+                return _parse_telemetry_line(res.stdout)
+        return NodeTelemetry(reachable=False, docker_ready=False)
 
 
 def _parse_telemetry_line(raw: str) -> NodeTelemetry:
-    parts = raw.strip().split("|")
-    if len(parts) != 3:
-        return NodeTelemetry(reachable=True)
-    try:
-        free_mb = int(parts[0].strip() or "0")
-        load_1m = float(parts[1].strip() or "0")
-        active = int(parts[2].strip() or "0")
-    except ValueError:
-        return NodeTelemetry(reachable=True)
-    return NodeTelemetry(
-        reachable=True,
-        free_ram_mb=free_mb,
-        load_avg_1m=load_1m,
-        active_containers=active,
-    )
+    for line in raw.splitlines():
+        if line.startswith("ORCH_TEL:"):
+            parts = line[len("ORCH_TEL:") :].strip().split("|")
+            if len(parts) == 3:
+                try:
+                    return NodeTelemetry(
+                        reachable=True,
+                        docker_ready=True,
+                        free_ram_mb=int(parts[0].strip()),
+                        load_avg_1m=float(parts[1].strip()),
+                        active_containers=int(parts[2].strip()),
+                    )
+                except ValueError:
+                    break
+    return NodeTelemetry(reachable=False, docker_ready=False)
 
 
 @dataclass
@@ -370,7 +382,16 @@ class DockerRunner(Runner):
         ]
         if session_mount:
             snapshot_dir = f"{workdir}/session"
-            cp_res = self._transport.exec(["cp", "-a", session_mount.node_dir, snapshot_dir], timeout=30)
+            # Expand leading ~/ on the target Worker Node so remote usernames work accurately
+            node_dir_expr = (
+                '"$HOME"/' + shlex.quote(session_mount.node_dir[2:])
+                if session_mount.node_dir.startswith("~/")
+                else shlex.quote(session_mount.node_dir)
+            )
+            cp_res = self._transport.exec(
+                ["sh", "-lc", f"cp -a {node_dir_expr} {shlex.quote(snapshot_dir)}"],
+                timeout=30,
+            )
             if cp_res.returncode != 0:
                 return RunnerResult(
                     success=False,
@@ -473,9 +494,13 @@ def build_runners(configs: list[WorkerNodeConfig]) -> dict[str, Runner]:
     for nc in configs:
         if nc.transport == "local":
             runners[nc.name] = DockerRunner(LocalTransport(), nc)
-        elif nc.transport == "ssh" and nc.address:
+        elif nc.transport == "ssh":
+            primary = nc.address or nc.tailscale_address
+            assert primary is not None
+            fallback = nc.tailscale_address if nc.address else None
             transport = SshTransport(
-                nc.address,
+                primary,
+                fallback_address=fallback,
                 user=nc.ssh_user,
                 port=nc.ssh_port,
                 key_path=nc.ssh_key_path,

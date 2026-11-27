@@ -241,7 +241,7 @@ def test_session_directory_mounts_isolated_per_run_snapshot(tmp_path: Path) -> N
 
     assert res.success is True
     assert any(
-        cmd[:2] == ["cp", "-a"] and str(node_session) in cmd[2]
+        cmd[:2] == ["sh", "-lc"] and "cp -a" in cmd[2] and str(node_session) in cmd[2]
         for cmd in transport.commands
     )
     docker_cmd = next(c for c in transport.commands if c[0] == "docker" and c[1] == "run")
