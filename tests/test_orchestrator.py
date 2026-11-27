@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from localorchestra.config import (
@@ -13,8 +12,8 @@ from localorchestra.config import (
     load_config,
 )
 from localorchestra.db import Database
-from localorchestra.models import RunStatus, Ticket, TicketState
-from localorchestra.orchestrator import BOT_ASSIGNEE, Orchestrator
+from localorchestra.models import Run, RunStatus, TaskType, Ticket, TicketState
+from localorchestra.orchestrator import Orchestrator
 from localorchestra.provider import ClaudeAdapter, FakeProvider
 from localorchestra.runner import FakeRunner
 from localorchestra.tracker import FakeTracker
@@ -39,7 +38,7 @@ def _make_orchestrator(
             )
         ],
         providers=[ProviderConfig(name="claude", cli_command="claude", max_concurrent=1)],
-        worker_nodes=[WorkerNodeConfig(name="local-lxc", transport="local", priority=1, max_concurrent=1)],
+        worker_nodes=[WorkerNodeConfig(name="local-lxc", transport="local", max_concurrent=1)],
     )
     orch = Orchestrator(
         config=config,
@@ -73,12 +72,10 @@ def test_dispatches_unblocked_ready_ticket_to_draft_pr() -> None:
     assert run.ticket_number == 10
     assert run.pr_number == 100
 
-    # Branch was pushed outside the container and workdir cleaned up
     assert len(runner.pushed_branches) == 1
     assert runner.pushed_branches[0][1] == "orch/10-add-health-endpoint"
     assert len(runner.cleaned_workdirs) == 1
 
-    # Draft PR opened with Closes #10 and /pr template sections
     assert len(tracker.prs) == 1
     pr = tracker.prs[0]
     assert pr["draft"] is True
@@ -87,8 +84,7 @@ def test_dispatches_unblocked_ready_ticket_to_draft_pr() -> None:
     assert "## Evidence" in pr["body"]
     assert "## Merge Danger" in pr["body"]
 
-    # Ticket was claimed on tracker
-    assert tracker.tickets[("Gelmi/DemoRepo", 10)].assignee == BOT_ASSIGNEE
+    assert tracker.tickets[("Gelmi/DemoRepo", 10)].assignee == tracker.assignee_name
     db.close()
 
 
@@ -131,7 +127,7 @@ def test_skips_blocked_and_non_ready_tickets() -> None:
     db.close()
 
 
-def test_polling_again_does_not_dispatch_duplicate_run() -> None:
+def test_polling_skips_claimed_or_actively_running_tickets() -> None:
     tracker = FakeTracker()
     tracker.add_ticket(
         Ticket(
@@ -142,20 +138,44 @@ def test_polling_again_does_not_dispatch_duplicate_run() -> None:
         ),
         open_blockers=0,
     )
+    tracker.add_ticket(
+        Ticket(
+            repo="Gelmi/DemoRepo",
+            number=21,
+            title="Already running in background",
+            labels=[TicketState.READY_FOR_AGENT.value],
+        ),
+        open_blockers=0,
+    )
     orch, _, runner, db = _make_orchestrator(tracker=tracker)
+    orch.config.providers[0].max_concurrent = 2
+    orch.config.worker_nodes[0].max_concurrent = 2
+
+    # Pre-seed ticket #21 as actively running (without a claim row) to test active-Run guard
+    db.insert_run(
+        Run(
+            id="active-run-21",
+            repo="Gelmi/DemoRepo",
+            ticket_number=21,
+            task=TaskType.IMPLEMENT,
+            provider="claude",
+            worker_node="local-lxc",
+            status=RunStatus.RUNNING,
+        )
+    )
 
     first_runs = orch.tick()
     second_runs = orch.tick()
 
+    # Only ticket #20 ran once; #21 was skipped because of its active Run
     assert len(first_runs) == 1
+    assert first_runs[0].ticket_number == 20
     assert second_runs == []
     assert len(runner.executions) == 1
 
-    # Even if GitHub assignee were cleared externally while claim exists in SQLite,
-    # DB claim still blocks duplicate dispatch.
+    # Clearing assignee externally still does not bypass SQLite claim
     tracker.tickets[("Gelmi/DemoRepo", 20)].assignee = None
-    third_runs = orch.tick()
-    assert third_runs == []
+    assert orch.tick() == []
     assert len(runner.executions) == 1
     db.close()
 
@@ -182,6 +202,30 @@ def test_failed_run_releases_claim_and_opens_no_pr() -> None:
     assert tracker.tickets[("Gelmi/DemoRepo", 30)].assignee is None
     assert db.is_claimed("Gelmi/DemoRepo", 30) is False
     assert len(runner.cleaned_workdirs) == 1
+    db.close()
+
+
+def test_missing_summary_artifact_fails_run_without_opening_pr() -> None:
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(
+            repo="Gelmi/DemoRepo",
+            number=32,
+            title="Missing artifact",
+            labels=[TicketState.READY_FOR_AGENT.value],
+        ),
+        open_blockers=0,
+    )
+    runner = FakeRunner(succeed=True, missing_summary=True)
+    orch, _, _, db = _make_orchestrator(tracker=tracker, runner=runner)
+
+    runs = orch.tick()
+
+    assert len(runs) == 1
+    assert runs[0].status == RunStatus.FAILED
+    assert tracker.prs == []
+    assert runner.pushed_branches == []
+    assert db.is_claimed("Gelmi/DemoRepo", 32) is False
     db.close()
 
 
@@ -239,30 +283,7 @@ def test_prompt_injects_conventions_brief_tdd_and_pr_contract() -> None:
     db.close()
 
 
-def test_cooldown_prevents_dispatch_until_cleared() -> None:
-    tracker = FakeTracker()
-    tracker.add_ticket(
-        Ticket(
-            repo="Gelmi/DemoRepo",
-            number=50,
-            title="Waiting on quota",
-            labels=[TicketState.READY_FOR_AGENT.value],
-        ),
-        open_blockers=0,
-    )
-    orch, _, runner, db = _make_orchestrator(tracker=tracker)
-    db.set_cooldown("claude", datetime.now(timezone.utc) + timedelta(minutes=30), "429")
-
-    assert orch.tick() == []
-    assert runner.executions == []
-
-    db.clear_cooldown("claude")
-    runs = orch.tick()
-    assert len(runs) == 1
-    db.close()
-
-
-def test_claude_adapter_detects_rate_limits_and_builds_headless_command() -> None:
+def test_claude_adapter_builds_headless_command() -> None:
     adapter = ClaudeAdapter()
     cmd = adapter.build_container_command("/run/prompt.txt")
     joined = " ".join(cmd)
@@ -270,24 +291,29 @@ def test_claude_adapter_detects_rate_limits_and_builds_headless_command() -> Non
     assert "--print" in joined
     assert "/run/prompt.txt" in joined
 
-    res_429 = adapter.parse_result(1, "", "Error: 429 Too Many Requests - rate limit exceeded")
-    assert res_429.success is False
-    assert res_429.rate_limited is True
-
     res_err = adapter.parse_result(1, "", "SyntaxError in module")
     assert res_err.success is False
-    assert res_err.rate_limited is False
+    assert "SyntaxError" in res_err.error
 
 
-def test_load_config_from_json(tmp_path: Path) -> None:
-    cfg_file = tmp_path / "config.json"
+def test_load_config_from_yaml(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text(
-        '{"projects": [{"repo": "Gelmi/Demo"}], '
-        '"providers": [{"name": "claude", "cli_command": "claude"}], '
-        '"worker_nodes": [{"name": "local-lxc", "transport": "local"}]}',
+        """
+projects:
+  - repo: Gelmi/Demo
+    check_commands: ["uv run pytest"]
+providers:
+  - name: claude
+    cli_command: claude
+worker_nodes:
+  - name: local-lxc
+    transport: local
+""".strip(),
         encoding="utf-8",
     )
     cfg = load_config(cfg_file)
     assert cfg.projects[0].repo == "Gelmi/Demo"
+    assert cfg.projects[0].check_commands == ["uv run pytest"]
     assert cfg.providers[0].name == "claude"
     assert cfg.worker_nodes[0].name == "local-lxc"

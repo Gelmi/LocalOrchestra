@@ -16,8 +16,6 @@ from localorchestra.tracker import TicketTracker
 
 logger = logging.getLogger(__name__)
 
-BOT_ASSIGNEE = "localorchestra-bot"
-
 
 class Orchestrator:
     """Core orchestration loop.
@@ -63,8 +61,8 @@ class Orchestrator:
         """Claim, execute, push, and open Draft PR for a single ticket."""
         run_id = str(uuid.uuid4())
 
-        provider, provider_config = self._select_provider(TaskType.IMPLEMENT)
-        if provider is None or provider_config is None:
+        provider, _ = self._select_provider()
+        if provider is None:
             logger.warning("No available Provider for implement task")
             return None
 
@@ -78,9 +76,11 @@ class Orchestrator:
             return None
 
         try:
-            self.tracker.set_assignee(ticket.repo, ticket.number, BOT_ASSIGNEE)
+            self.tracker.set_assignee(ticket.repo, ticket.number, self.tracker.assignee_name)
         except Exception as e:
-            logger.warning("Failed to set assignee on %s#%d: %s", ticket.repo, ticket.number, e)
+            self.db.release_claim(ticket.repo, ticket.number)
+            logger.warning("Failed to claim assignee on %s#%d: %s", ticket.repo, ticket.number, e)
+            return None
 
         branch_name = f"orch/{ticket.number}-{_slugify(ticket.title)}"
         run = Run(
@@ -96,7 +96,6 @@ class Orchestrator:
         self.db.update_run_status(run_id, RunStatus.RUNNING)
 
         prompt = build_implement_prompt(ticket, check_commands=project.check_commands)
-        timeout = self.config.implement_timeout_seconds
         docker_image = project.docker_image or self.config.universal_docker_image
 
         logger.info(
@@ -112,25 +111,17 @@ class Orchestrator:
             provider_cmd=provider.build_container_command("/run/prompt.txt"),
             provider_env=provider.build_env(),
             docker_image=docker_image,
-            timeout_seconds=timeout,
+            timeout_seconds=self.config.implement_timeout_seconds,
         )
 
         try:
-            if not result.success:
+            if not result.success or result.summary is None:
                 parsed = provider.parse_result(result.returncode, result.stdout, result.stderr)
-                err = parsed.error or result.error
-                self.db.update_run_status(run_id, RunStatus.FAILED, error=err)
-                self._release_ticket(ticket)
-                logger.error("Run %s failed: %s", run_id[:8], err)
-                return self.db.get_run(run_id)
+                return self._fail_run(run_id, ticket, result.error or parsed.error)
 
             # ADR-0004: Push branch outside the Runner container
             if not runner.push_branch(result.repo_dir, result.branch):
-                err = f"Failed to push branch {result.branch}"
-                self.db.update_run_status(run_id, RunStatus.FAILED, error=err)
-                self._release_ticket(ticket)
-                logger.error("Run %s failed: %s", run_id[:8], err)
-                return self.db.get_run(run_id)
+                return self._fail_run(run_id, ticket, f"Failed to push branch {result.branch}")
 
             pr_number = self._open_draft_pr(project, ticket, result)
             self.db.update_run_status(
@@ -138,7 +129,7 @@ class Orchestrator:
                 RunStatus.SUCCEEDED,
                 branch=result.branch,
                 pr_number=pr_number,
-                summary_artifact=result.summary,
+                summary_artifact=result.summary.model_dump(),
             )
 
             logger.info(
@@ -150,14 +141,17 @@ class Orchestrator:
             if result.workdir:
                 runner.cleanup_workdir(result.workdir)
 
-    def _select_provider(
-        self, task: TaskType
-    ) -> tuple[ProviderAdapter | None, ProviderConfig | None]:
-        """Pick the first available Provider for a Task."""
+    def _fail_run(self, run_id: str, ticket: Ticket, error: str) -> Run | None:
+        """Record failure, release claim, and log error."""
+        self.db.update_run_status(run_id, RunStatus.FAILED, error=error)
+        self._release_ticket(ticket)
+        logger.error("Run %s failed: %s", run_id[:8], error)
+        return self.db.get_run(run_id)
+
+    def _select_provider(self) -> tuple[ProviderAdapter | None, ProviderConfig | None]:
+        """Pick the first available Provider."""
         for pc in self.config.providers:
             if not pc.enabled:
-                continue
-            if self.db.is_provider_cooling(pc.name):
                 continue
             if self.db.count_active_runs_for_provider(pc.name) >= pc.max_concurrent:
                 continue
@@ -167,9 +161,8 @@ class Orchestrator:
         return None, None
 
     def _select_worker_node(self) -> tuple[WorkerNodeConfig | None, Runner | None]:
-        """Pick the first available Worker Node by priority."""
-        sorted_nodes = sorted(self.config.worker_nodes, key=lambda n: n.priority)
-        for node in sorted_nodes:
+        """Pick the first available Worker Node."""
+        for node in self.config.worker_nodes:
             if self.db.count_active_runs_on_node(node.name) >= node.max_concurrent:
                 continue
             runner = self.runners.get(node.name)
@@ -180,16 +173,13 @@ class Orchestrator:
     def _open_draft_pr(
         self, project: ProjectConfig, ticket: Ticket, result: RunnerResult
     ) -> int:
-        """Open a Draft PR using the RunnerResult summary."""
-        summary = result.summary or {}
-        title = summary.get("title", f"Implement #{ticket.number}: {ticket.title}")
-        body = summary.get("body", f"Implements #{ticket.number}.")
-
+        """Open a Draft PR using the validated RunSummary artifact."""
+        assert result.summary is not None
         return self.tracker.create_draft_pr(
             project.repo,
             head=result.branch,
-            title=title,
-            body=body,
+            title=result.summary.title,
+            body=result.summary.body,
             closes_issue=ticket.number,
         )
 
@@ -197,7 +187,7 @@ class Orchestrator:
         """Release claim on a ticket."""
         self.db.release_claim(ticket.repo, ticket.number)
         try:
-            self.tracker.remove_assignee(ticket.repo, ticket.number, BOT_ASSIGNEE)
+            self.tracker.remove_assignee(ticket.repo, ticket.number, self.tracker.assignee_name)
         except Exception:
             pass
 

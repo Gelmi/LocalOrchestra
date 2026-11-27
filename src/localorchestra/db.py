@@ -1,4 +1,4 @@
-"""SQLite persistence for Runs, claims, and Provider cooldowns."""
+"""SQLite persistence for Runs and ticket claims."""
 
 from __future__ import annotations
 
@@ -32,12 +32,6 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
 CREATE INDEX IF NOT EXISTS idx_runs_ticket ON runs(repo, ticket_number);
 
-CREATE TABLE IF NOT EXISTS provider_cooldowns (
-    provider TEXT PRIMARY KEY,
-    until TEXT NOT NULL,
-    reason TEXT
-);
-
 CREATE TABLE IF NOT EXISTS claims (
     repo TEXT NOT NULL,
     ticket_number INTEGER NOT NULL,
@@ -49,7 +43,7 @@ CREATE TABLE IF NOT EXISTS claims (
 
 
 class Database:
-    """Thin wrapper around SQLite for Run lifecycle and Provider state."""
+    """Thin SQLite wrapper for Run lifecycle and ticket claims."""
 
     def __init__(self, path: str | Path = ":memory:") -> None:
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
@@ -58,8 +52,6 @@ class Database:
 
     def close(self) -> None:
         self._conn.close()
-
-    # -- Claims ---------------------------------------------------------------
 
     def try_claim(self, repo: str, ticket_number: int, run_id: str) -> bool:
         """Atomically claim a ticket for a Run. Returns False if already claimed."""
@@ -86,8 +78,6 @@ class Database:
             (repo, ticket_number),
         ).fetchone()
         return row is not None
-
-    # -- Runs -----------------------------------------------------------------
 
     def insert_run(self, run: Run) -> None:
         self._conn.execute(
@@ -154,96 +144,33 @@ class Database:
             vals.append(json.dumps(summary_artifact))
 
         vals.append(run_id)
-        self._conn.execute(
-            f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", vals
-        )
+        self._conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", vals)
         self._conn.commit()
 
     def get_run(self, run_id: str) -> Run | None:
         row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return _row_to_run(row) if row else None
 
-    def get_active_runs(self) -> list[Run]:
-        rows = self._conn.execute(
-            "SELECT * FROM runs WHERE status IN ('queued', 'running')"
-        ).fetchall()
-        return [_row_to_run(r) for r in rows]
-
-    def get_runs_for_ticket(self, repo: str, ticket_number: int) -> list[Run]:
-        rows = self._conn.execute(
-            "SELECT * FROM runs WHERE repo = ? AND ticket_number = ? ORDER BY attempt",
+    def has_active_run(self, repo: str, ticket_number: int) -> bool:
+        """Return True if the ticket has a queued or running Run."""
+        row = self._conn.execute(
+            "SELECT 1 FROM runs WHERE repo = ? AND ticket_number = ? AND status IN ('queued', 'running')",
             (repo, ticket_number),
-        ).fetchall()
-        return [_row_to_run(r) for r in rows]
+        ).fetchone()
+        return row is not None
 
     def count_active_runs_on_node(self, worker_node: str) -> int:
-        row = self._conn.execute(
-            "SELECT COUNT(*) FROM runs WHERE worker_node = ? AND status IN ('queued', 'running')",
-            (worker_node,),
-        ).fetchone()
-        return row[0]
+        return self._count_active_runs("worker_node", worker_node)
 
     def count_active_runs_for_provider(self, provider: str) -> int:
+        return self._count_active_runs("provider", provider)
+
+    def _count_active_runs(self, column: str, value: str) -> int:
         row = self._conn.execute(
-            "SELECT COUNT(*) FROM runs WHERE provider = ? AND status IN ('queued', 'running')",
-            (provider,),
+            f"SELECT COUNT(*) FROM runs WHERE {column} = ? AND status IN ('queued', 'running')",
+            (value,),
         ).fetchone()
-        return row[0]
-
-    def abort_stale_runs(self) -> list[Run]:
-        """Mark all running/queued Runs as aborted (crash recovery)."""
-        rows = self._conn.execute(
-            "SELECT * FROM runs WHERE status IN ('queued', 'running')"
-        ).fetchall()
-        stale = [_row_to_run(r) for r in rows]
-        if stale:
-            now = _now_str()
-            self._conn.execute(
-                "UPDATE runs SET status = 'aborted', finished_at = ?, error = 'crash recovery' "
-                "WHERE status IN ('queued', 'running')",
-                (now,),
-            )
-            # Release all claims for aborted runs
-            for run in stale:
-                self.release_claim(run.repo, run.ticket_number)
-            self._conn.commit()
-        return stale
-
-    # -- Provider cooldowns ---------------------------------------------------
-
-    def set_cooldown(self, provider: str, until: datetime, reason: str = "") -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO provider_cooldowns (provider, until, reason) VALUES (?, ?, ?)",
-            (provider, _dt_str(until), reason),
-        )
-        self._conn.commit()
-
-    def get_cooldown(self, provider: str) -> datetime | None:
-        row = self._conn.execute(
-            "SELECT until FROM provider_cooldowns WHERE provider = ?", (provider,)
-        ).fetchone()
-        if row is None:
-            return None
-        until = datetime.fromisoformat(row["until"])
-        if until <= datetime.now(timezone.utc):
-            self._conn.execute(
-                "DELETE FROM provider_cooldowns WHERE provider = ?", (provider,)
-            )
-            self._conn.commit()
-            return None
-        return until
-
-    def clear_cooldown(self, provider: str) -> None:
-        self._conn.execute(
-            "DELETE FROM provider_cooldowns WHERE provider = ?", (provider,)
-        )
-        self._conn.commit()
-
-    def is_provider_cooling(self, provider: str) -> bool:
-        return self.get_cooldown(provider) is not None
-
-
-# -- Helpers ------------------------------------------------------------------
+        return int(row[0])
 
 
 def _now_str() -> str:
@@ -260,6 +187,5 @@ def _row_to_run(row: sqlite3.Row) -> Run:
     d["status"] = RunStatus(d["status"])
     if d.get("summary_artifact"):
         d["summary_artifact"] = json.loads(d["summary_artifact"])
-    # Drop the created_at column which is not in the model
     d.pop("created_at", None)
     return Run.model_validate(d)

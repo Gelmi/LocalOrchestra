@@ -16,25 +16,19 @@ def compute_frontier(
 
     A ticket is in the Frontier when:
     1. It carries the `ready-for-agent` label
-    2. All its `blocked_by` dependencies are closed (open_blockers == 0)
-    3. It is not currently claimed by an active Run
-    4. It has no assignee (not already being worked on)
+    2. It has no assignee on the Ticket Tracker
+    3. It has no active claim or queued/running Run in SQLite
+    4. All its `blocked_by` dependencies are closed (open_blockers == 0)
     """
     candidates = tracker.list_ready_tickets(repo)
     frontier: list[Ticket] = []
 
     for ticket in candidates:
-        # Skip tickets already assigned (claimed manually or by us)
         if ticket.assignee is not None:
             continue
-
-        # Skip tickets already claimed in our DB
-        if db.is_claimed(repo, ticket.number):
+        if db.is_claimed(repo, ticket.number) or db.has_active_run(repo, ticket.number):
             continue
-
-        # Check blocking dependencies
-        open_blockers = tracker.get_open_blocker_count(repo, ticket.number)
-        if open_blockers > 0:
+        if tracker.get_open_blocker_count(repo, ticket.number) > 0:
             continue
 
         ticket.open_blockers = 0

@@ -1,8 +1,4 @@
-"""ProviderAdapter interface and Claude Code implementation.
-
-A ProviderAdapter wraps a single AI CLI, translating Task prompts,
-timeouts, output parsing, and rate-limit detection into a uniform contract.
-"""
+"""ProviderAdapter interface and Claude Code implementation."""
 
 from __future__ import annotations
 
@@ -13,16 +9,15 @@ from dataclasses import dataclass
 
 @dataclass
 class ProviderResult:
-    """Outcome of a headless agent CLI invocation."""
+    """Outcome of a headless Provider CLI invocation."""
 
     success: bool
     output: str = ""
     error: str = ""
-    rate_limited: bool = False
 
 
 class ProviderAdapter(ABC):
-    """Uniform contract for invoking an AI coding agent headless."""
+    """Uniform contract for invoking a Provider headless inside a Runner."""
 
     @property
     @abstractmethod
@@ -39,7 +34,7 @@ class ProviderAdapter(ABC):
 
     @abstractmethod
     def parse_result(self, returncode: int, stdout: str, stderr: str) -> ProviderResult:
-        """Normalize CLI exit status, output, and rate-limit detection."""
+        """Normalize CLI exit status and output."""
 
 
 class ClaudeAdapter(ProviderAdapter):
@@ -62,34 +57,16 @@ class ClaudeAdapter(ProviderAdapter):
 
     def parse_result(self, returncode: int, stdout: str, stderr: str) -> ProviderResult:
         if returncode != 0:
-            combined = f"{stderr}\n{stdout}"
-            return ProviderResult(
-                success=False,
-                output=stdout,
-                error=stderr or stdout,
-                rate_limited=_detect_rate_limit(combined),
-            )
+            return ProviderResult(success=False, output=stdout, error=stderr or stdout)
         return ProviderResult(success=True, output=stdout)
 
 
-# ---------------------------------------------------------------------------
-# Fake for tests
-# ---------------------------------------------------------------------------
-
-
 class FakeProvider(ProviderAdapter):
-    """Deterministic provider for tests at the ProviderAdapter seam."""
+    """Deterministic Provider for tests at the ProviderAdapter seam."""
 
-    def __init__(
-        self,
-        provider_name: str = "claude",
-        *,
-        succeed: bool = True,
-        rate_limited: bool = False,
-    ) -> None:
+    def __init__(self, provider_name: str = "claude", *, succeed: bool = True) -> None:
         self._name = provider_name
         self._succeed = succeed
-        self._rate_limited = rate_limited
 
     @property
     def name(self) -> str:
@@ -102,27 +79,6 @@ class FakeProvider(ProviderAdapter):
         return {}
 
     def parse_result(self, returncode: int, stdout: str, stderr: str) -> ProviderResult:
-        if self._rate_limited:
-            return ProviderResult(success=False, error="rate limit", rate_limited=True)
         if not self._succeed or returncode != 0:
             return ProviderResult(success=False, error=stderr or "agent failed")
         return ProviderResult(success=True, output=stdout)
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _detect_rate_limit(text: str) -> bool:
-    """Check if CLI output indicates a rate limit or quota error."""
-    indicators = [
-        "rate limit",
-        "rate_limit",
-        "quota exceeded",
-        "too many requests",
-        "429",
-        "resource_exhausted",
-    ]
-    lower = text.lower()
-    return any(ind in lower for ind in indicators)

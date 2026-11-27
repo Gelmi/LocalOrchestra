@@ -9,18 +9,10 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
-# ---------------------------------------------------------------------------
-# Enums
-# ---------------------------------------------------------------------------
-
-
 class TaskType(str, enum.Enum):
     """The kind of work a Run performs."""
 
-    EXPLORE = "explore"
     IMPLEMENT = "implement"
-    REVIEW = "review"
-    REWORK = "rework"
 
 
 class RunStatus(str, enum.Enum):
@@ -43,15 +35,10 @@ class TicketState(str, enum.Enum):
     WONTFIX = "wontfix"
 
 
-# ---------------------------------------------------------------------------
-# Ticket (read from the Ticket Tracker)
-# ---------------------------------------------------------------------------
-
-
 class Ticket(BaseModel):
     """A GitHub issue as seen by the Orchestrator."""
 
-    repo: str  # owner/repo
+    repo: str
     number: int
     title: str
     body: str = ""
@@ -60,15 +47,21 @@ class Ticket(BaseModel):
     assignee: str | None = None
 
 
-# ---------------------------------------------------------------------------
-# Run (persisted in SQLite)
-# ---------------------------------------------------------------------------
+class RunSummary(BaseModel):
+    """Structured output produced by the Runner inside the container."""
+
+    branch: str
+    commit_sha: str
+    title: str
+    body: str
+    tests_passed: bool = False
+    typecheck_passed: bool = False
 
 
 class Run(BaseModel):
     """Record of a single Task execution."""
 
-    id: str  # uuid
+    id: str
     repo: str
     ticket_number: int
     task: TaskType
@@ -83,19 +76,3 @@ class Run(BaseModel):
     finished_at: datetime | None = None
     error: str | None = None
     summary_artifact: dict[str, Any] | None = None
-
-
-# ---------------------------------------------------------------------------
-# Run summary artifact (written by the Runner, read by the Orchestrator)
-# ---------------------------------------------------------------------------
-
-
-class RunSummary(BaseModel):
-    """Structured output produced by the Runner inside the container."""
-
-    branch: str
-    commit_sha: str
-    title: str  # PR title
-    body: str  # PR body in /pr format
-    tests_passed: bool = False
-    typecheck_passed: bool = False

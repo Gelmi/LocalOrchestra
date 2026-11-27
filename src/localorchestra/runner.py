@@ -1,42 +1,24 @@
-"""Transport and Runner: how the Orchestrator dispatches work to Worker Nodes.
-
-Transport is the boundary between the Orchestrator and the Worker Node.
-Runner manages the disposable container lifecycle on the Worker Node.
-"""
+"""Transport and Runner: how the Orchestrator dispatches Runs to Worker Nodes."""
 
 from __future__ import annotations
 
 import json
 import logging
-import os
-import shutil
 import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from localorchestra.config import ProjectConfig, WorkerNodeConfig
+from localorchestra.models import RunSummary
 
 logger = logging.getLogger(__name__)
 
 
-# ---------------------------------------------------------------------------
-# Transport interface
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class NodeTelemetry:
-    """Live health snapshot from a Worker Node."""
-
-    reachable: bool = True
-    free_ram_mb: int = 0
-    load_avg_1m: float = 0.0
-    active_containers: int = 0
-
-
 class Transport(ABC):
-    """Execute commands and manage files on a Worker Node."""
+    """Execute commands and write files on a Worker Node."""
 
     @abstractmethod
     def exec(
@@ -48,17 +30,9 @@ class Transport(ABC):
     def write_file(self, remote_path: str, content: str) -> None:
         """Write a text file onto the Worker Node."""
 
-    @abstractmethod
-    def get_telemetry(self) -> NodeTelemetry:
-        """Probe live health of the Worker Node."""
-
-    @abstractmethod
-    def copy_from(self, remote_path: str, local_path: str) -> None:
-        """Copy a file from the Worker Node to the Hub."""
-
 
 class LocalTransport(Transport):
-    """Execute directly on the Hub machine."""
+    """Execute directly on the local Orchestrator environment."""
 
     def exec(
         self, cmd: list[str], *, cwd: str | None = None, timeout: int = 60
@@ -70,27 +44,6 @@ class LocalTransport(Transport):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-    def get_telemetry(self) -> NodeTelemetry:
-        try:
-            free_mb = 0
-            with open("/proc/meminfo", encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("MemAvailable:"):
-                        free_mb = int(line.split()[1]) // 1024
-                        break
-            load_1m = os.getloadavg()[0]
-            return NodeTelemetry(reachable=True, free_ram_mb=free_mb, load_avg_1m=load_1m)
-        except Exception:
-            return NodeTelemetry(reachable=True)
-
-    def copy_from(self, remote_path: str, local_path: str) -> None:
-        shutil.copy2(remote_path, local_path)
-
-
-# ---------------------------------------------------------------------------
-# Runner: manages the ephemeral container lifecycle
-# ---------------------------------------------------------------------------
-
 
 @dataclass
 class RunnerResult:
@@ -99,9 +52,8 @@ class RunnerResult:
     success: bool
     branch: str = ""
     commit_sha: str = ""
-    summary: dict | None = None
+    summary: RunSummary | None = None
     error: str = ""
-    container_id: str = ""
     workdir: str = ""
     repo_dir: str = ""
     stdout: str = ""
@@ -114,10 +66,12 @@ class Runner(ABC):
 
     @abstractmethod
     def prepare_mirror(self, project: ProjectConfig) -> str:
-        """Ensure the local bare Git mirror is up to date. Return the mirror path."""
+        """Ensure the local Git mirror is up to date. Return the mirror path."""
 
     @abstractmethod
-    def create_run_clone(self, project: ProjectConfig, run_id: str, branch_name: str) -> tuple[str, str]:
+    def create_run_clone(
+        self, project: ProjectConfig, run_id: str, branch_name: str
+    ) -> tuple[str, str]:
         """Create an isolated `git clone --local` for a Run. Returns (workdir, repo_dir)."""
 
     @abstractmethod
@@ -143,10 +97,6 @@ class Runner(ABC):
     def cleanup_workdir(self, workdir: str) -> None:
         """Remove the temporary Run directory."""
 
-    @abstractmethod
-    def cleanup_container(self, container_id: str) -> None:
-        """Remove a container by ID."""
-
 
 class DockerRunner(Runner):
     """Manages ephemeral Docker containers for Runs on a Worker Node."""
@@ -155,27 +105,31 @@ class DockerRunner(Runner):
         self._transport = transport
         self._node = node_config
 
+    @staticmethod
+    def _clone_source(project: ProjectConfig) -> str:
+        return project.clone_url or f"https://github.com/{project.repo}.git"
+
     def prepare_mirror(self, project: ProjectConfig) -> str:
         mirror_path = f"{self._node.mirror_base}/{project.repo}.git"
-        clone_source = project.clone_url or f"https://github.com/{project.repo}.git"
+        clone_source = self._clone_source(project)
 
         check = self._transport.exec(["test", "-d", mirror_path])
         if check.returncode != 0:
             parent = str(Path(mirror_path).parent)
             self._transport.exec(["mkdir", "-p", parent])
             res = self._transport.exec(
-                ["git", "clone", "--bare", clone_source, mirror_path],
+                ["git", "clone", "--mirror", clone_source, mirror_path],
                 timeout=120,
             )
             if res.returncode != 0:
-                raise RuntimeError(f"git clone --bare failed: {res.stderr}")
+                raise RuntimeError(f"git clone --mirror failed: {res.stderr}")
         else:
             res = self._transport.exec(
-                ["git", "-C", mirror_path, "fetch", "--all", "--prune"],
+                ["git", "-C", mirror_path, "remote", "update", "--prune"],
                 timeout=60,
             )
             if res.returncode != 0:
-                raise RuntimeError(f"git fetch mirror failed: {res.stderr}")
+                raise RuntimeError(f"git remote update failed: {res.stderr}")
 
         return mirror_path
 
@@ -196,9 +150,10 @@ class DockerRunner(Runner):
         if clone_res.returncode != 0:
             raise RuntimeError(f"git clone --local failed: {clone_res.stderr}")
 
-        # Point origin back to upstream URL so push outside container targets the remote, not the mirror
-        clone_source = project.clone_url or f"https://github.com/{project.repo}.git"
-        self._transport.exec(["git", "-C", repo_dir, "remote", "set-url", "origin", clone_source])
+        # Point origin back to upstream so push outside container targets remote, not the local mirror
+        self._transport.exec(
+            ["git", "-C", repo_dir, "remote", "set-url", "origin", self._clone_source(project)]
+        )
 
         checkout_res = self._transport.exec(["git", "-C", repo_dir, "checkout", "-b", branch_name])
         if checkout_res.returncode != 0:
@@ -243,13 +198,15 @@ class DockerRunner(Runner):
             "-v", f"{prompt_file}:/run/prompt.txt:ro",
             "-v", f"{summary_file}:/run/summary.json",
         ]
-        for host_path, container_path in (project.cache_volumes or {}).items():
-            abs_host = f"{self._node.cache_base}/{host_path}"
-            self._transport.exec(["mkdir", "-p", abs_host])
-            volume_flags.extend(["-v", f"{abs_host}:{container_path}"])
+        for cache_name, container_path in project.cache_volumes.items():
+            node_cache_dir = f"{self._node.cache_base}/{cache_name}"
+            self._transport.exec(["mkdir", "-p", node_cache_dir])
+            volume_flags.extend(["-v", f"{node_cache_dir}:{container_path}"])
 
+        container_name = f"orch-{run_id}"
         docker_cmd = [
             "docker", "run", "--rm",
+            "--name", container_name,
             "--label", f"orchestrator-run-id={run_id}",
             "--workdir", "/workspace",
             "--env-file", env_file,
@@ -258,10 +215,11 @@ class DockerRunner(Runner):
             *provider_cmd,
         ]
 
-        logger.info("Runner: starting container for run %s", run_id)
+        logger.info("Runner: starting container %s", container_name)
         try:
             run_result = self._transport.exec(docker_cmd, timeout=timeout_seconds)
         except subprocess.TimeoutExpired:
+            self._transport.exec(["docker", "rm", "-f", container_name], timeout=15)
             return RunnerResult(
                 success=False,
                 error=f"Runner timed out after {timeout_seconds}s",
@@ -282,12 +240,18 @@ class DockerRunner(Runner):
             )
 
         cat_result = self._transport.exec(["cat", summary_file])
-        summary = None
-        if cat_result.returncode == 0 and cat_result.stdout.strip():
-            try:
-                summary = json.loads(cat_result.stdout)
-            except json.JSONDecodeError:
-                summary = None
+        try:
+            summary = RunSummary.model_validate_json(cat_result.stdout)
+        except (ValidationError, ValueError) as e:
+            return RunnerResult(
+                success=False,
+                error=f"Invalid or missing /run/summary.json: {e}",
+                workdir=workdir,
+                repo_dir=repo_dir,
+                stdout=run_result.stdout,
+                stderr=run_result.stderr,
+                returncode=0,
+            )
 
         branch_res = self._transport.exec(["git", "-C", repo_dir, "rev-parse", "--abbrev-ref", "HEAD"])
         sha_res = self._transport.exec(["git", "-C", repo_dir, "rev-parse", "HEAD"])
@@ -320,14 +284,6 @@ class DockerRunner(Runner):
         if workdir:
             self._transport.exec(["rm", "-rf", workdir], timeout=30)
 
-    def cleanup_container(self, container_id: str) -> None:
-        self._transport.exec(["docker", "rm", "-f", container_id], timeout=10)
-
-
-# ---------------------------------------------------------------------------
-# Fake for tests
-# ---------------------------------------------------------------------------
-
 
 class FakeTransport(Transport):
     """Deterministic transport for tests at the Transport seam."""
@@ -335,13 +291,11 @@ class FakeTransport(Transport):
     def __init__(
         self,
         *,
-        reachable: bool = True,
-        free_ram_mb: int = 8000,
         container_summary: dict | None = None,
+        timeout_on_docker: bool = False,
     ) -> None:
-        self._reachable = reachable
-        self._free_ram_mb = free_ram_mb
         self._container_summary = container_summary
+        self._timeout_on_docker = timeout_on_docker
         self.commands: list[list[str]] = []
         self.written_files: dict[str, str] = {}
 
@@ -351,8 +305,11 @@ class FakeTransport(Transport):
         self.commands.append(cmd)
         if cmd[0] == "mktemp":
             return subprocess.CompletedProcess(cmd, 0, stdout="/tmp/fake-run\n", stderr="")
-        if cmd[0] == "docker" and self._container_summary is not None:
-            self.written_files["/tmp/fake-run/summary.json"] = json.dumps(self._container_summary)
+        if cmd[0] == "docker" and cmd[1] == "run":
+            if self._timeout_on_docker:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            if self._container_summary is not None:
+                self.written_files["/tmp/fake-run/summary.json"] = json.dumps(self._container_summary)
         if cmd[:2] == ["cat", "/tmp/fake-run/summary.json"]:
             summary = self.written_files.get("/tmp/fake-run/summary.json", "")
             return subprocess.CompletedProcess(cmd, 0, stdout=summary, stderr="")
@@ -361,23 +318,20 @@ class FakeTransport(Transport):
     def write_file(self, remote_path: str, content: str) -> None:
         self.written_files[remote_path] = content
 
-    def get_telemetry(self) -> NodeTelemetry:
-        return NodeTelemetry(
-            reachable=self._reachable,
-            free_ram_mb=self._free_ram_mb,
-            load_avg_1m=0.5,
-        )
-
-    def copy_from(self, remote_path: str, local_path: str) -> None:
-        pass
-
 
 class FakeRunner(Runner):
     """Deterministic runner for tests at the Runner seam."""
 
-    def __init__(self, *, succeed: bool = True, push_succeed: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        succeed: bool = True,
+        push_succeed: bool = True,
+        missing_summary: bool = False,
+    ) -> None:
         self._succeed = succeed
         self._push_succeed = push_succeed
+        self._missing_summary = missing_summary
         self.executions: list[dict] = []
         self.pushed_branches: list[tuple[str, str]] = []
         self.cleaned_workdirs: list[str] = []
@@ -422,20 +376,28 @@ class FakeRunner(Runner):
                 repo_dir=f"/tmp/work/{run_id}/repo",
                 returncode=1,
             )
+        if self._missing_summary:
+            return RunnerResult(
+                success=False,
+                error="Invalid or missing /run/summary.json",
+                workdir=f"/tmp/work/{run_id}",
+                repo_dir=f"/tmp/work/{run_id}/repo",
+                returncode=0,
+            )
         return RunnerResult(
             success=True,
             branch=branch_name,
             commit_sha="abc123",
             workdir=f"/tmp/work/{run_id}",
             repo_dir=f"/tmp/work/{run_id}/repo",
-            summary={
-                "branch": branch_name,
-                "commit_sha": "abc123",
-                "title": f"Implement #{run_id[:8]}",
-                "body": "## Summary\n\nDone.\n\n## Evidence\n\n- **Before:** failing\n  **After:** passing\n\n## Merge Danger\n\n**Door:** two-way\n\n**Blast Radius:** minimal",
-                "tests_passed": True,
-                "typecheck_passed": True,
-            },
+            summary=RunSummary(
+                branch=branch_name,
+                commit_sha="abc123",
+                title=f"Implement #{run_id[:8]}",
+                body="## Summary\n\nDone.\n\n## Evidence\n\n- **Before:** failing\n  **After:** passing\n\n## Merge Danger\n\n**Door:** two-way\n\n**Blast Radius:** minimal",
+                tests_passed=True,
+                typecheck_passed=True,
+            ),
         )
 
     def push_branch(self, repo_dir: str, branch_name: str) -> bool:
@@ -444,6 +406,3 @@ class FakeRunner(Runner):
 
     def cleanup_workdir(self, workdir: str) -> None:
         self.cleaned_workdirs.append(workdir)
-
-    def cleanup_container(self, container_id: str) -> None:
-        pass

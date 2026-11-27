@@ -9,8 +9,8 @@ from localorchestra.config import ProjectConfig, WorkerNodeConfig
 from localorchestra.runner import DockerRunner, FakeTransport, LocalTransport
 
 
-def _init_upstream_bare_repo(tmp_path: Path) -> Path:
-    """Create a real local bare repo with one commit on main to act as origin."""
+def _init_upstream_bare_repo(tmp_path: Path) -> tuple[Path, Path]:
+    """Create a real local bare repo with one commit on main plus its seed working tree."""
     upstream = tmp_path / "upstream.git"
     work = tmp_path / "seed"
     subprocess.run(["git", "init", "--bare", "-b", "main", str(upstream)], check=True, capture_output=True)
@@ -21,13 +21,13 @@ def _init_upstream_bare_repo(tmp_path: Path) -> Path:
     subprocess.run(["git", "-C", str(work), "add", "README.md"], check=True)
     subprocess.run(["git", "-C", str(work), "commit", "-m", "init"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, capture_output=True)
-    return upstream
+    return upstream, work
 
 
-def test_local_bare_mirror_creates_isolated_clones_and_pushes_outside_container(
+def test_local_mirror_updates_refs_creates_isolated_clones_and_pushes_outside_container(
     tmp_path: Path,
 ) -> None:
-    upstream = _init_upstream_bare_repo(tmp_path)
+    upstream, seed_work = _init_upstream_bare_repo(tmp_path)
     mirror_base = tmp_path / "mirrors"
     cache_base = tmp_path / "caches"
 
@@ -44,10 +44,20 @@ def test_local_bare_mirror_creates_isolated_clones_and_pushes_outside_container(
     runner = DockerRunner(LocalTransport(), node)
 
     workdir1, repo1 = runner.create_run_clone(project, "run-11111111", "orch/1-first")
+
+    # Push a brand-new commit to upstream AFTER initial mirror creation
+    (seed_work / "CHANGELOG.md").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed_work), "add", "CHANGELOG.md"], check=True)
+    subprocess.run(["git", "-C", str(seed_work), "commit", "-m", "second commit"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_work), "push", "origin", "main"], check=True, capture_output=True)
+
     workdir2, repo2 = runner.create_run_clone(project, "run-22222222", "orch/2-second")
 
     try:
         assert (mirror_base / "Gelmi/DemoRepo.git").is_dir()
+
+        # Second clone picked up the new upstream commit via mirror remote update
+        assert (Path(repo2) / "CHANGELOG.md").read_text(encoding="utf-8") == "v2\n"
 
         # Each Run has an isolated .git directory (not a shared worktree)
         common1 = subprocess.run(
@@ -119,19 +129,40 @@ def test_docker_runner_strips_github_tokens_and_mounts_caches() -> None:
 
     assert res.success is True
     assert res.summary is not None
-    assert res.summary["commit_sha"] == "deadbeef"
+    assert res.summary.commit_sha == "deadbeef"
 
-    # Verify env-file stripped GitHub tokens (ADR-0004)
     env_file = transport.written_files["/tmp/fake-run/provider.env"]
     assert "CLAUDE_CODE_OAUTH_TOKEN=claude-secret" in env_file
     assert "GH_TOKEN" not in env_file
     assert "GITHUB_TOKEN" not in env_file
 
-    # Verify docker command structure
     docker_cmds = [c for c in transport.commands if c[0] == "docker"]
     assert len(docker_cmds) == 1
     cmd_str = " ".join(docker_cmds[0])
     assert "--rm" in cmd_str
+    assert "--name orch-run-9999" in cmd_str
     assert "orchestrator-run-id=run-9999" in cmd_str
     assert "/var/cache/orch/caches/pnpm-store:/root/.local/share/pnpm/store" in cmd_str
     assert ".ssh" not in cmd_str
+
+
+def test_docker_runner_removes_container_on_timeout() -> None:
+    transport = FakeTransport(timeout_on_docker=True)
+    node = WorkerNodeConfig(name="local-lxc")
+    project = ProjectConfig(repo="Gelmi/DemoRepo")
+    runner = DockerRunner(transport, node)
+
+    res = runner.execute(
+        run_id="run-timeout-1",
+        project=project,
+        branch_name="orch/8-timeout",
+        prompt="Do the work",
+        provider_cmd=["claude", "--print"],
+        provider_env={},
+        docker_image="localorchestra-runner:latest",
+        timeout_seconds=5,
+    )
+
+    assert res.success is False
+    assert "timed out" in res.error
+    assert ["docker", "rm", "-f", "orch-run-timeout-1"] in transport.commands

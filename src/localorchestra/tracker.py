@@ -1,8 +1,7 @@
 """TicketTracker interface and GitHub implementation.
 
-The TicketTracker is the boundary through which the Orchestrator reads tickets
-and writes status transitions.  All `gh` CLI calls are isolated behind this
-interface so the rest of the codebase can be tested with a fake tracker.
+All `gh` CLI calls live behind this seam so the Orchestrator loop can be
+tested against a deterministic in-memory FakeTracker.
 """
 
 from __future__ import annotations
@@ -18,7 +17,12 @@ logger = logging.getLogger(__name__)
 
 
 class TicketTracker(ABC):
-    """Read/write interface to the Ticket Tracker."""
+    """Read/write interface to the Ticket Tracker and Git Host."""
+
+    @property
+    @abstractmethod
+    def assignee_name(self) -> str:
+        """Identifier used when claiming tickets on the Ticket Tracker."""
 
     @abstractmethod
     def list_ready_tickets(self, repo: str) -> list[Ticket]:
@@ -26,7 +30,7 @@ class TicketTracker(ABC):
 
     @abstractmethod
     def get_open_blocker_count(self, repo: str, number: int) -> int:
-        """Return the number of *open* blocking dependencies for a ticket."""
+        """Return the number of open blocking dependencies for a ticket."""
 
     @abstractmethod
     def set_assignee(self, repo: str, number: int, assignee: str) -> None:
@@ -35,16 +39,6 @@ class TicketTracker(ABC):
     @abstractmethod
     def remove_assignee(self, repo: str, number: int, assignee: str) -> None:
         """Release a ticket claim."""
-
-    @abstractmethod
-    def add_comment(self, repo: str, number: int, body: str) -> None:
-        """Post a comment on a ticket."""
-
-    @abstractmethod
-    def swap_label(
-        self, repo: str, number: int, remove: TicketState, add: TicketState
-    ) -> None:
-        """Atomically swap one triage label for another."""
 
     @abstractmethod
     def create_draft_pr(
@@ -58,18 +52,16 @@ class TicketTracker(ABC):
     ) -> int:
         """Create a Draft Pull Request and return its number."""
 
-    @abstractmethod
-    def mark_pr_ready(self, repo: str, pr_number: int) -> None:
-        """Promote a Draft PR to Ready for Review."""
-
 
 class GitHubTracker(TicketTracker):
     """Implementation that shells out to `gh` CLI."""
 
-    BOT_ASSIGNEE = "localorchestra[bot]"
+    def __init__(self, assignee: str = "@me") -> None:
+        self._assignee = assignee
 
-    def __init__(self, assignee: str | None = None) -> None:
-        self._assignee = assignee or self.BOT_ASSIGNEE
+    @property
+    def assignee_name(self) -> str:
+        return self._assignee
 
     def list_ready_tickets(self, repo: str) -> list[Ticket]:
         raw = self._gh(
@@ -83,29 +75,23 @@ class GitHubTracker(TicketTracker):
             "[.[] | {number, title, body, labels: [.labels[].name], assignee: (.assignees[0].login // null)}]",
         )
         items = json.loads(raw) if raw.strip() else []
-        tickets: list[Ticket] = []
-        for item in items:
-            tickets.append(
-                Ticket(
-                    repo=repo,
-                    number=item["number"],
-                    title=item["title"],
-                    body=item.get("body", ""),
-                    labels=item.get("labels", []),
-                    assignee=item.get("assignee"),
-                )
+        return [
+            Ticket(
+                repo=repo,
+                number=item["number"],
+                title=item["title"],
+                body=item.get("body", ""),
+                labels=item.get("labels", []),
+                assignee=item.get("assignee"),
             )
-        return tickets
+            for item in items
+        ]
 
     def get_open_blocker_count(self, repo: str, number: int) -> int:
         raw = self._gh(
-            "issue",
-            "view",
-            str(number),
-            "-R", repo,
-            "--json", "blockedBy",
-            "--jq",
-            '[.blockedBy.nodes[] | select(.state == "OPEN")] | length',
+            "api",
+            f"repos/{repo}/issues/{number}",
+            "--jq", ".issue_dependencies_summary.blocked_by",
         )
         try:
             return int(raw.strip())
@@ -118,19 +104,6 @@ class GitHubTracker(TicketTracker):
     def remove_assignee(self, repo: str, number: int, assignee: str) -> None:
         self._gh("issue", "edit", str(number), "-R", repo, "--remove-assignee", assignee)
 
-    def add_comment(self, repo: str, number: int, body: str) -> None:
-        self._gh("issue", "comment", str(number), "-R", repo, "--body", body)
-
-    def swap_label(
-        self, repo: str, number: int, remove: TicketState, add: TicketState
-    ) -> None:
-        self._gh(
-            "issue", "edit", str(number),
-            "-R", repo,
-            "--remove-label", remove.value,
-            "--add-label", add.value,
-        )
-
     def create_draft_pr(
         self,
         repo: str,
@@ -140,9 +113,7 @@ class GitHubTracker(TicketTracker):
         body: str,
         closes_issue: int | None = None,
     ) -> int:
-        pr_body = body
-        if closes_issue:
-            pr_body = f"Closes #{closes_issue}\n\n{body}"
+        pr_body = f"Closes #{closes_issue}\n\n{body}" if closes_issue else body
         raw = self._gh(
             "pr", "create",
             "-R", repo,
@@ -151,14 +122,8 @@ class GitHubTracker(TicketTracker):
             "--body", pr_body,
             "--draft",
         )
-        # gh pr create outputs the PR URL; extract the number
         url = raw.strip().rstrip("/")
         return int(url.split("/")[-1])
-
-    def mark_pr_ready(self, repo: str, pr_number: int) -> None:
-        self._gh("pr", "ready", str(pr_number), "-R", repo)
-
-    # -- helpers --------------------------------------------------------------
 
     @staticmethod
     def _gh(*args: str) -> str:
@@ -168,21 +133,19 @@ class GitHubTracker(TicketTracker):
         return result.stdout
 
 
-# ---------------------------------------------------------------------------
-# In-memory fake for tests
-# ---------------------------------------------------------------------------
-
-
 class FakeTracker(TicketTracker):
     """Deterministic in-memory tracker for tests at the TicketTracker seam."""
 
-    def __init__(self) -> None:
+    def __init__(self, assignee: str = "localorchestra-bot") -> None:
+        self._assignee = assignee
         self.tickets: dict[tuple[str, int], Ticket] = {}
-        self.blockers: dict[tuple[str, int], int] = {}  # (repo, number) -> open count
-        self.comments: list[tuple[str, int, str]] = []
+        self.blockers: dict[tuple[str, int], int] = {}
         self.prs: list[dict] = []
-        self.ready_prs: set[int] = set()
         self._next_pr = 100
+
+    @property
+    def assignee_name(self) -> str:
+        return self._assignee
 
     def add_ticket(self, ticket: Ticket, open_blockers: int = 0) -> None:
         self.tickets[(ticket.repo, ticket.number)] = ticket
@@ -208,18 +171,6 @@ class FakeTracker(TicketTracker):
         if t and t.assignee == assignee:
             t.assignee = None
 
-    def add_comment(self, repo: str, number: int, body: str) -> None:
-        self.comments.append((repo, number, body))
-
-    def swap_label(
-        self, repo: str, number: int, remove: TicketState, add: TicketState
-    ) -> None:
-        t = self.tickets.get((repo, number))
-        if t:
-            if remove.value in t.labels:
-                t.labels.remove(remove.value)
-            t.labels.append(add.value)
-
     def create_draft_pr(
         self,
         repo: str,
@@ -243,6 +194,3 @@ class FakeTracker(TicketTracker):
             }
         )
         return pr_num
-
-    def mark_pr_ready(self, repo: str, pr_number: int) -> None:
-        self.ready_prs.add(pr_number)
