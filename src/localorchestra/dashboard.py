@@ -247,16 +247,9 @@ def create_dashboard_app(
 
     @app.post("/controls/runs/{run_id}/cancel", response_class=HTMLResponse)
     def cancel_active_run(request: Request, run_id: str) -> HTMLResponse:
-        if orchestrator is not None:
-            orchestrator.cancel_run(run_id)
-        else:
-            run = db.get_run(run_id)
-            if run and run.status in (RunStatus.QUEUED, RunStatus.RUNNING):
-                runner = runners.get(run.worker_node)
-                if runner is not None:
-                    runner.cleanup_orphaned_containers({run.id})
-                db.update_run_status(run.id, RunStatus.ABORTED, error="cancelled from dashboard")
-                db.release_claim(run.repo, run.ticket_number)
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        orchestrator.cancel_run(run_id)
         return templates.TemplateResponse(request, "_runs.html", {"request": request, **_runs_context()})
 
     @app.post("/controls/tickets/requeue", response_class=HTMLResponse)
@@ -265,11 +258,9 @@ def create_dashboard_app(
         repo: str = Form(...),
         ticket_number: int = Form(...),
     ) -> HTMLResponse:
-        if orchestrator is not None:
-            orchestrator.requeue_ticket(repo, ticket_number)
-        else:
-            db.clear_escalated_ticket(repo, ticket_number)
-            db.release_claim(repo, ticket_number)
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        orchestrator.requeue_ticket(repo, ticket_number)
         return templates.TemplateResponse(request, "_queue.html", {"request": request, **_queue_context()})
 
     return app

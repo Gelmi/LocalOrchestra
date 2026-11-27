@@ -236,7 +236,7 @@ def test_session_directory_mounts_isolated_per_run_snapshot(tmp_path: Path) -> N
         provider_env={},
         docker_image="localorchestra-runner:latest",
         timeout_seconds=600,
-        session_mount=SessionMount(node_dir=str(node_session), container_dir="/root/.gemini"),
+        session_mount=SessionMount(node_dir=str(node_session), container_dir="/home/runner/.gemini"),
     )
 
     assert res.success is True
@@ -246,8 +246,8 @@ def test_session_directory_mounts_isolated_per_run_snapshot(tmp_path: Path) -> N
     )
     docker_cmd = next(c for c in transport.commands if c[0] == "docker" and c[1] == "run")
     cmd_str = " ".join(docker_cmd)
-    assert "/tmp/fake-run/session:/root/.gemini" in cmd_str
-    assert f"{node_session}:/root/.gemini" not in cmd_str
+    assert "/tmp/fake-run/session:/home/runner/.gemini" in cmd_str
+    assert f"{node_session}:/home/runner/.gemini" not in cmd_str
 
 
 def test_worker_node_provider_credentials_supply_env_and_session_mount(tmp_path: Path) -> None:
@@ -300,7 +300,7 @@ def test_worker_node_provider_credentials_supply_env_and_session_mount(tmp_path:
     exec_call = runner.executions[0]
     assert exec_call["session_mount"] == SessionMount(
         node_dir=str(node_session),
-        container_dir="/root/.gemini",
+        container_dir="/home/runner/.gemini",
     )
     assert exec_call["provider_env"] == {"GEMINI_API_KEY": "node-secret"}
     db.close()

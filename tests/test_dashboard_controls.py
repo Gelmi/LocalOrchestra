@@ -26,8 +26,8 @@ from localorchestra.models import (
     TicketState,
 )
 from localorchestra.orchestrator import Orchestrator
-from localorchestra.provider import ClaudeAdapter
-from localorchestra.runner import FakeRunner
+from localorchestra.provider import ClaudeAdapter, FakeProvider
+from localorchestra.runner import FakeRunner, RunnerResult
 from localorchestra.tracker import FakeTracker
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -174,12 +174,133 @@ def test_dashboard_cancel_active_run_and_requeue_ticket(tmp_path: Path) -> None:
     assert TicketState.READY_FOR_HUMAN.value not in tracker.tickets[("Gelmi/DemoRepo", 4)].labels
     assert tracker.tickets[("Gelmi/DemoRepo", 4)].assignee is None
     assert db.list_escalated_tickets() == []
+
+    # Cancelled (#3) and requeued PR-backed (#4) tickets are both dispatched on the next tick
+    tick_runs = orch.tick()
+    assert {r.ticket_number: r.task for r in tick_runs} == {
+        3: TaskType.IMPLEMENT,
+        4: TaskType.REWORK,
+    }
+    assert all(r.status == RunStatus.SUCCEEDED for r in tick_runs)
+    db.close()
+
+
+def test_cancel_run_during_execution_stays_aborted_without_escalating(tmp_path: Path) -> None:
+    import threading
+
+    db = Database(":memory:")
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(
+            repo="Gelmi/DemoRepo",
+            number=5,
+            title="Cancel while running",
+            labels=[TicketState.READY_FOR_AGENT.value],
+        )
+    )
+    config = OrchestratorConfig(
+        projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
+        providers=[ProviderConfig(name="claude", cli_command="claude")],
+        worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+    )
+    started = threading.Event()
+    release_worker = threading.Event()
+
+    class BlockingRunner(FakeRunner):
+        def execute(self, **kwargs):  # type: ignore[override]
+            started.set()
+            release_worker.wait(timeout=5)
+            return RunnerResult(success=False, returncode=137, error="container killed")
+
+    runner = BlockingRunner()
+    orch = Orchestrator(
+        config=config,
+        db=db,
+        tracker=tracker,
+        providers={"claude": FakeProvider("claude")},
+        runners={"local-lxc": runner},
+    )
+
+    runs_out: list[Run] = []
+    worker = threading.Thread(target=lambda: runs_out.extend(orch.tick()))
+    worker.start()
+    try:
+        assert started.wait(timeout=5)
+        active = [r for r in db.list_recent_runs() if r.status == RunStatus.RUNNING]
+        assert len(active) == 1
+        cancelled = orch.cancel_run(active[0].id)
+        assert cancelled is not None and cancelled.status == RunStatus.ABORTED
+    finally:
+        release_worker.set()
+        worker.join(timeout=5)
+
+    final_run = db.get_run(active[0].id)
+    assert final_run is not None
+    assert final_run.status == RunStatus.ABORTED
+    assert db.list_escalated_tickets() == []
+    assert db.is_claimed("Gelmi/DemoRepo", 5) is False
+    db.close()
+
+
+def test_requeue_pre_pr_escalated_ticket_resets_failure_budget(tmp_path: Path) -> None:
+    db = Database(":memory:")
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(
+            repo="Gelmi/DemoRepo",
+            number=6,
+            title="Pre-PR stalled ticket",
+            labels=[TicketState.READY_FOR_HUMAN.value],
+        )
+    )
+    for idx in range(3):
+        db.insert_run(
+            Run(
+                id=f"old-fail-{idx}",
+                repo="Gelmi/DemoRepo",
+                ticket_number=6,
+                task=TaskType.IMPLEMENT,
+                provider="claude",
+                worker_node="local-lxc",
+                status=RunStatus.FAILED,
+                error="boom",
+            )
+        )
+    db.record_escalated_ticket("Gelmi/DemoRepo", 6, "Pre-PR stalled ticket", "failed 3 times")
+
+    config = OrchestratorConfig(
+        projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
+        providers=[ProviderConfig(name="claude", cli_command="claude")],
+        worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+    )
+    runner = FakeRunner(succeed=False)
+    orch = Orchestrator(
+        config=config,
+        db=db,
+        tracker=tracker,
+        providers={"claude": FakeProvider("claude")},
+        runners={"local-lxc": runner},
+    )
+
+    assert orch.requeue_ticket("Gelmi/DemoRepo", 6) is True
+    assert db.count_failed_runs("Gelmi/DemoRepo", 6, TaskType.IMPLEMENT) == 0
+
+    runs = orch.tick()
+    assert len(runs) == 1
+    assert runs[0].status == RunStatus.FAILED
+    # One failure after requeue should NOT immediately re-escalate (budget is fresh = 3)
+    assert db.list_escalated_tickets() == []
+    assert TicketState.READY_FOR_AGENT.value in tracker.tickets[("Gelmi/DemoRepo", 6)].labels
     db.close()
 
 
 def test_runner_dockerfile_and_lxc_systemd_packaging_present_and_valid(tmp_path: Path) -> None:
     dockerfile = (_REPO_ROOT / "deploy" / "runner" / "Dockerfile").read_text(encoding="utf-8")
     assert "USER runner" in dockerfile
+    assert "/home/runner/.gemini" in dockerfile
+    assert "/home/runner/.codex" in dockerfile
+    assert "/home/runner/.local/share/opencode" in dockerfile
+    assert "AGY_INSTALL_URL" in dockerfile
     assert "git" in dockerfile
     assert "uv" in dockerfile
     assert "GITHUB_TOKEN" not in dockerfile

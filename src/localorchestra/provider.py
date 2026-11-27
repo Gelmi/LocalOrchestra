@@ -192,7 +192,7 @@ class AgyGeminiAdapter(ProviderAdapter):
 
     @property
     def default_container_session_dir(self) -> str:
-        return "/root/.gemini"
+        return "/home/runner/.gemini"
 
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         args = ["agy", "--print", "--output-format", "json", "--dangerously-skip-permissions"]
@@ -215,7 +215,7 @@ class CodexAdapter(ProviderAdapter):
 
     @property
     def default_container_session_dir(self) -> str:
-        return "/root/.codex"
+        return "/home/runner/.codex"
 
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox"]
@@ -234,7 +234,7 @@ class OpenCodeAdapter(ProviderAdapter):
 
     @property
     def default_container_session_dir(self) -> str:
-        return "/root/.local/share/opencode"
+        return "/home/runner/.local/share/opencode"
 
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["opencode", "run"]
