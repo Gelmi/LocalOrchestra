@@ -204,20 +204,45 @@ class Database:
 
     def abort_stale_runs(self) -> list[Run]:
         """Mark all queued/running Runs as aborted during crash recovery."""
+        active_statuses = (RunStatus.QUEUED.value, RunStatus.RUNNING.value)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM runs WHERE status IN ('queued', 'running')"
+                "SELECT * FROM runs WHERE status IN (?, ?)", active_statuses
             ).fetchall()
             stale = [_row_to_run(r) for r in rows]
             if stale:
                 now = _now_str()
                 self._conn.execute(
-                    "UPDATE runs SET status = 'aborted', finished_at = ?, error = 'crash recovery' "
-                    "WHERE status IN ('queued', 'running')",
-                    (now,),
+                    "UPDATE runs SET status = ?, finished_at = ?, error = 'crash recovery' "
+                    "WHERE status IN (?, ?)",
+                    (RunStatus.ABORTED.value, now, *active_statuses),
                 )
                 self._conn.commit()
             return stale
+
+    def get_orphaned_claims(self) -> list[tuple[str, int]]:
+        """Return (repo, ticket_number) claims with no active Run and no active PrLifecycle."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT c.repo, c.ticket_number
+                   FROM claims c
+                   LEFT JOIN runs r ON r.id = c.run_id AND r.status IN (?, ?)
+                   LEFT JOIN pr_lifecycles p ON p.repo = c.repo AND p.ticket_number = c.ticket_number
+                   WHERE r.id IS NULL AND p.repo IS NULL""",
+                (RunStatus.QUEUED.value, RunStatus.RUNNING.value),
+            ).fetchall()
+            return [(row["repo"], int(row["ticket_number"])) for row in rows]
+
+    def count_failed_runs(self, repo: str, ticket_number: int, task: TaskType) -> int:
+        """Return number of failed Runs for a ticket/task (excluding rate-limit/abort)."""
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT COUNT(*) FROM runs
+                   WHERE repo = ? AND ticket_number = ? AND task = ? AND status = ?
+                     AND (error IS NULL OR error NOT LIKE '%rate limit%')""",
+                (repo, ticket_number, task.value, RunStatus.FAILED.value),
+            ).fetchone()
+            return int(row[0])
 
     def count_active_runs_on_node(self, worker_node: str) -> int:
         return self._count_active_runs("worker_node", worker_node)

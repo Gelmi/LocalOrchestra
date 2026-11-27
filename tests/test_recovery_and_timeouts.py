@@ -234,3 +234,97 @@ def test_startup_crash_recovery_aborts_stale_runs_cleans_orphans_and_avoids_dupl
     assert by_ticket[402].task == TaskType.REVIEW
     assert len([pr for pr in tracker.prs if pr["closes_issue"] == 402]) == 1
     db.close()
+
+
+def test_timeout_still_terminates_container_when_docker_logs_fails() -> None:
+    class FailingLogsTransport(FakeTransport):
+        def exec(self, cmd: list[str], *, cwd: str | None = None, timeout: int = 60):
+            if cmd[:2] == ["docker", "logs"]:
+                raise subprocess.TimeoutExpired(cmd, timeout)
+            return super().exec(cmd, cwd=cwd, timeout=timeout)
+
+    transport = FailingLogsTransport(timeout_on_docker=True)
+    runner = DockerRunner(transport, WorkerNodeConfig(name="local-lxc"))
+    res = runner.execute(
+        run_id="run-logs-fail",
+        project=ProjectConfig(repo="Gelmi/DemoRepo"),
+        branch_name="orch/99-fail",
+        prompt="Work",
+        provider_cmd=["claude", "--print"],
+        provider_env={},
+        docker_image="localorchestra-runner:latest",
+        timeout_seconds=5,
+    )
+    assert res.success is False
+    assert ["docker", "rm", "-f", "orch-run-logs-fail"] in transport.commands
+
+
+def test_startup_recovery_ignores_containers_when_no_stale_runs_and_cleans_orphaned_claims() -> None:
+    db = Database(":memory:")
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(
+            repo="Gelmi/DemoRepo",
+            number=403,
+            title="Orphan claim",
+            labels=[TicketState.READY_FOR_AGENT.value],
+            assignee="localorchestra-bot",
+        )
+    )
+    # Claim without corresponding active Run row
+    db.try_claim("Gelmi/DemoRepo", 403, "missing-run-403")
+
+    runner = FakeRunner()
+    runner.orphaned_containers = {"unrelated-container"}
+    orch = Orchestrator(
+        config=OrchestratorConfig(
+            projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
+            providers=[ProviderConfig(name="claude", cli_command="claude")],
+            worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+        ),
+        db=db,
+        tracker=tracker,
+        providers={"claude": ClaudeAdapter()},
+        runners={"local-lxc": runner},
+    )
+
+    assert orch.recover_on_startup() == []
+    # Unrelated container untouched when no stale runs exist
+    assert runner.cleaned_orphans == []
+    assert "unrelated-container" in runner.orphaned_containers
+    # Orphaned claim released
+    assert db.is_claimed("Gelmi/DemoRepo", 403) is False
+    assert tracker.tickets[("Gelmi/DemoRepo", 403)].assignee is None
+    db.close()
+
+
+def test_review_timeouts_escalate_to_ready_for_human_after_max_cycles(tmp_path: Path) -> None:
+    db = Database(":memory:")
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(repo="Gelmi/DemoRepo", number=404, title="Review timeouts", labels=[TicketState.READY_FOR_AGENT.value])
+    )
+    runner = FakeRunner()
+    orch = Orchestrator(
+        config=OrchestratorConfig(
+            max_rework_cycles=2,
+            projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
+            providers=[ProviderConfig(name="claude", cli_command="claude")],
+            worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+            log_dir=str(tmp_path / "logs"),
+        ),
+        db=db,
+        tracker=tracker,
+        providers={"claude": ClaudeAdapter()},
+        runners={"local-lxc": runner},
+    )
+
+    orch.tick()  # implement succeeds -> AWAITING_REVIEW on next tick
+    runner._succeed = False  # review fails/times out on every attempt
+    orch.tick()  # review fail 1
+    orch.tick()  # review fail 2 -> escalates to ready-for-human
+
+    ticket = tracker.tickets[("Gelmi/DemoRepo", 404)]
+    assert TicketState.READY_FOR_HUMAN.value in ticket.labels
+    assert TicketState.READY_FOR_AGENT.value not in ticket.labels
+    db.close()
