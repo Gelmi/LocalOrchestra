@@ -178,7 +178,6 @@ def test_polling_skips_claimed_or_actively_running_tickets() -> None:
     # Clearing assignee externally still does not bypass SQLite claim
     tracker.tickets[("Gelmi/DemoRepo", 20)].assignee = None
     assert orch.tick() == []
-    assert [r.task for r in db.get_runs_for_ticket("Gelmi/DemoRepo", 20)] if hasattr(db, "get_runs_for_ticket") else True
     db.close()
 
 

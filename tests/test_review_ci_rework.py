@@ -12,7 +12,7 @@ from localorchestra.db import Database
 from localorchestra.models import (
     CiCheckResult,
     CiStatus,
-    PrWorkflowState,
+    PrStage,
     ReviewVerdict,
     RunStatus,
     TaskType,
@@ -33,23 +33,40 @@ def _setup_multi_provider_orch(
     db = Database(":memory:")
     tracker = FakeTracker()
     r = runner or FakeRunner()
-    providers_cfg = [ProviderConfig(name="claude", cli_command="claude")]
-    adapters = {"claude": ClaudeAdapter()}
+    providers_cfg = [
+        ProviderConfig(
+            name="claude",
+            cli_command="claude",
+            model="claude-sonnet",
+            rework_model="claude-opus",
+        )
+    ]
+    adapters = {"claude": ClaudeAdapter(model="claude-sonnet")}
     if not only_one_provider:
         providers_cfg.extend(
             [
-                ProviderConfig(name="agy-gemini", cli_command="agy"),
-                ProviderConfig(name="codex", cli_command="codex"),
+                ProviderConfig(
+                    name="agy-gemini",
+                    cli_command="agy",
+                    effort="medium",
+                    rework_effort="high",
+                ),
+                ProviderConfig(
+                    name="codex",
+                    cli_command="codex",
+                    model="gpt-5-codex",
+                    rework_model="gpt-5-codex-high",
+                ),
             ]
         )
-        adapters["agy-gemini"] = AgyGeminiAdapter()
-        adapters["codex"] = CodexAdapter()
+        adapters["agy-gemini"] = AgyGeminiAdapter(effort="medium")
+        adapters["codex"] = CodexAdapter(model="gpt-5-codex")
 
     config = OrchestratorConfig(
         projects=[ProjectConfig(repo="Gelmi/DemoRepo", check_commands=["uv run pytest"])],
         providers=providers_cfg,
         worker_nodes=[WorkerNodeConfig(name="local-lxc", max_concurrent=2)],
-        # Even if claude is listed first for REVIEW, cross-provider rule must avoid implement_provider
+        # Even if claude is listed first for REVIEW/REWORK, exclusion progresses cleanly
         task_preferences={
             TaskType.IMPLEMENT: ["claude", "agy-gemini"],
             TaskType.REVIEW: ["claude", "agy-gemini", "codex"],
@@ -90,7 +107,7 @@ def test_ci_pending_waits_ci_fail_triggers_rework_and_pass_promotes_ready_pr() -
     tracker.set_ci_result("Gelmi/DemoRepo", 100, CiCheckResult(status=CiStatus.PENDING))
     assert orch.tick() == []
 
-    # Tick 3: CI failed -> goes straight to rework (zero review runs spent!)
+    # Tick 3: CI failed -> goes straight to rework (zero review runs spent!) and escalates model
     tracker.set_ci_result(
         "Gelmi/DemoRepo",
         100,
@@ -99,7 +116,8 @@ def test_ci_pending_waits_ci_fail_triggers_rework_and_pass_promotes_ready_pr() -
     rework_runs = orch.tick()
     assert len(rework_runs) == 1
     assert rework_runs[0].task == TaskType.REWORK
-    assert rework_runs[0].provider == "codex"  # escalated away from claude
+    assert rework_runs[0].provider == "codex"
+    assert "gpt-5-codex-high" in " ".join(runner.executions[-1]["provider_cmd"])
     assert "Failed checks: pytest" in runner.executions[-1]["prompt"]
     assert runner.executions[-1]["checkout_existing"] is True
 
@@ -108,10 +126,9 @@ def test_ci_pending_waits_ci_fail_triggers_rework_and_pass_promotes_ready_pr() -
     review_runs = orch.tick()
     assert len(review_runs) == 1
     assert review_runs[0].task == TaskType.REVIEW
-    assert review_runs[0].provider == "agy-gemini"  # cross-provider!
+    assert review_runs[0].provider == "agy-gemini"
     assert runner.executions[-1]["summary_model"] is ReviewVerdict
 
-    # Review passed: two-axis comment posted, PR marked Ready (never merged per ADR-0002)
     assert len(tracker.pr_comments) == 1
     assert "### Standards" in tracker.pr_comments[0][2]
     assert "### Spec" in tracker.pr_comments[0][2]
@@ -119,13 +136,33 @@ def test_ci_pending_waits_ci_fail_triggers_rework_and_pass_promotes_ready_pr() -
     assert tracker.prs[0]["draft"] is False
     assert tracker.prs[0]["merged"] is False
 
-    wf = db.get_pr_workflow("Gelmi/DemoRepo", 201)
-    assert wf is not None and wf.state == PrWorkflowState.COMPLETED
+    lifecycle = db.get_pr_lifecycle("Gelmi/DemoRepo", 201)
+    assert lifecycle is not None and lifecycle.stage == PrStage.COMPLETED
+    db.close()
+
+
+def test_provider_override_does_not_bypass_cross_provider_cold_review() -> None:
+    orch, tracker, _, db = _setup_multi_provider_orch()
+    tracker.add_ticket(
+        Ticket(
+            repo="Gelmi/DemoRepo",
+            number=204,
+            title="Forced implementer still gets cross-provider review",
+            labels=[TicketState.READY_FOR_AGENT.value, "provider:claude"],
+        )
+    )
+
+    impl = orch.tick()
+    assert impl[0].provider == "claude"
+
+    rev = orch.tick()
+    assert rev[0].task == TaskType.REVIEW
+    assert rev[0].provider == "agy-gemini"
     db.close()
 
 
 def test_cold_review_falls_back_when_only_one_provider_available() -> None:
-    orch, tracker, _, db = _setup_multi_provider_orch(only_one_provider=True)
+    orch, tracker, runner, db = _setup_multi_provider_orch(only_one_provider=True)
     tracker.add_ticket(
         Ticket(
             repo="Gelmi/DemoRepo",
@@ -145,7 +182,7 @@ def test_cold_review_falls_back_when_only_one_provider_available() -> None:
     db.close()
 
 
-def test_three_failed_rework_cycles_escalate_to_ready_for_human() -> None:
+def test_three_failed_rework_cycles_escalate_providers_then_ready_for_human() -> None:
     failing_review = FakeRunner(
         review_verdict=ReviewVerdict(
             passed=False,
@@ -154,7 +191,7 @@ def test_three_failed_rework_cycles_escalate_to_ready_for_human() -> None:
             summary="FAIL",
         )
     )
-    orch, tracker, _, db = _setup_multi_provider_orch(runner=failing_review)
+    orch, tracker, runner, db = _setup_multi_provider_orch(runner=failing_review)
     tracker.add_ticket(
         Ticket(
             repo="Gelmi/DemoRepo",
@@ -164,10 +201,12 @@ def test_three_failed_rework_cycles_escalate_to_ready_for_human() -> None:
         )
     )
 
-    # Tick 1: implement
-    orch.tick()
+    # Tick 1: implement with claude
+    impl = orch.tick()
+    assert impl[0].provider == "claude"
 
-    # Cycles 1, 2, 3: review fails -> rework executes
+    # Rework 1 skips claude (implementer) -> picks codex; Rework 2 skips claude+codex -> agy-gemini
+    rework_providers: list[str] = []
     for expected_attempt in (1, 2, 3):
         rev = orch.tick()
         assert [r.task for r in rev] == [TaskType.REVIEW]
@@ -175,8 +214,13 @@ def test_three_failed_rework_cycles_escalate_to_ready_for_human() -> None:
         assert [r.task for r in rew] == [TaskType.REWORK]
         assert rew[0].attempt == expected_attempt
         assert rew[0].status == RunStatus.SUCCEEDED
+        rework_providers.append(rew[0].provider)
 
-    # 4th review fails -> hits max_rework_cycles=3 -> next tick escalates to ready-for-human
+    assert rework_providers[0] == "codex"
+    assert rework_providers[1] == "agy-gemini"
+    assert "high" in " ".join(runner.executions[-1]["provider_cmd"])  # rework_effort="high"
+
+    # 4th review fails -> hits max_rework_cycles=3 -> escalates to ready-for-human
     rev4 = orch.tick()
     assert [r.task for r in rev4] == [TaskType.REVIEW]
     assert orch.tick() == []
@@ -188,8 +232,7 @@ def test_three_failed_rework_cycles_escalate_to_ready_for_human() -> None:
     assert db.is_claimed("Gelmi/DemoRepo", 203) is False
     assert any("3 rework cycle(s)" in c[2] for c in tracker.comments)
 
-    wf = db.get_pr_workflow("Gelmi/DemoRepo", 203)
-    assert wf is not None and wf.state == PrWorkflowState.READY_FOR_HUMAN
-    # Subsequent ticks do nothing
+    lifecycle = db.get_pr_lifecycle("Gelmi/DemoRepo", 203)
+    assert lifecycle is not None and lifecycle.stage == PrStage.READY_FOR_HUMAN
     assert orch.tick() == []
     db.close()

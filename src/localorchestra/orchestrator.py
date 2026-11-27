@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
@@ -11,8 +12,8 @@ from localorchestra.db import Database
 from localorchestra.frontier import compute_frontier
 from localorchestra.models import (
     CiStatus,
-    PrWorkflow,
-    PrWorkflowState,
+    PrLifecycle,
+    PrStage,
     ReviewVerdict,
     Run,
     RunStatus,
@@ -27,6 +28,16 @@ from localorchestra.runner import Runner, RunnerResult
 from localorchestra.tracker import TicketTracker
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ExecutionTarget:
+    """Bundled Provider and Worker Node chosen for one Run."""
+
+    provider: ProviderAdapter
+    provider_config: ProviderConfig
+    worker_node_config: WorkerNodeConfig
+    runner: Runner
 
 
 class Orchestrator:
@@ -47,12 +58,12 @@ class Orchestrator:
         self.runners = runners
 
     def tick(self) -> list[Run]:
-        """Execute one polling cycle: advance active PR workflows, then dispatch Frontier."""
+        """Execute one polling cycle: advance active PR lifecycles, then dispatch Frontier."""
         created_runs: list[Run] = []
 
         for project in self.config.projects:
-            for wf in self.db.get_active_pr_workflows(project.repo):
-                run = self._advance_pr_workflow(project, wf)
+            for lifecycle in self.db.get_active_pr_lifecycles(project.repo):
+                run = self._advance_pr_lifecycle(project, lifecycle)
                 if run:
                     created_runs.append(run)
 
@@ -69,17 +80,11 @@ class Orchestrator:
     # -- Initial implement Run ------------------------------------------------
 
     def _dispatch_implement(self, project: ProjectConfig, ticket: Ticket) -> Run | None:
+        target = self._select_target(TaskType.IMPLEMENT, ticket)
+        if target is None:
+            return None
+
         run_id = str(uuid.uuid4())
-        provider, provider_config = self.select_provider(TaskType.IMPLEMENT, ticket)
-        if provider is None or provider_config is None:
-            logger.warning("No available Provider for %s#%d", ticket.repo, ticket.number)
-            return None
-
-        worker_node_config, runner = self._select_worker_node()
-        if worker_node_config is None or runner is None:
-            logger.warning("No available Worker Node")
-            return None
-
         if not self.db.try_claim(ticket.repo, ticket.number, run_id):
             return None
 
@@ -97,10 +102,7 @@ class Orchestrator:
             project=project,
             ticket=ticket,
             task=TaskType.IMPLEMENT,
-            provider=provider,
-            provider_config=provider_config,
-            worker_node_config=worker_node_config,
-            runner=runner,
+            target=target,
             branch_name=branch_name,
             prompt=prompt,
             timeout_seconds=self.config.implement_timeout_seconds,
@@ -111,7 +113,7 @@ class Orchestrator:
             return run
 
         assert isinstance(result.summary, RunSummary)
-        if not runner.push_branch(result.repo_dir, result.branch):
+        if not target.runner.push_branch(result.repo_dir, result.branch):
             return self._fail_run(run_id, ticket, f"Failed to push branch {result.branch}", release_claim=True)
 
         pr_number = self.tracker.create_draft_pr(
@@ -121,22 +123,16 @@ class Orchestrator:
             body=result.summary.body,
             closes_issue=ticket.number,
         )
-        self.db.update_run_status(
-            run_id,
-            RunStatus.SUCCEEDED,
-            branch=result.branch,
-            pr_number=pr_number,
-            summary_artifact=result.summary.model_dump(),
-        )
-        self.db.upsert_pr_workflow(
-            PrWorkflow(
+        self._complete_run(run_id, result.branch, pr_number, result.summary.model_dump())
+        self.db.upsert_pr_lifecycle(
+            PrLifecycle(
                 repo=project.repo,
                 ticket_number=ticket.number,
                 pr_number=pr_number,
                 branch=result.branch,
-                implement_provider=provider.name,
-                last_provider=provider.name,
-                state=PrWorkflowState.AWAITING_CI,
+                implement_provider=target.provider.name,
+                tried_providers=[target.provider.name],
+                stage=PrStage.AWAITING_CI,
             )
         )
         logger.info("Run %s succeeded: Draft PR #%d for %s#%d", run_id[:8], pr_number, ticket.repo, ticket.number)
@@ -144,61 +140,54 @@ class Orchestrator:
 
     # -- Post-Draft-PR lifecycle (CI -> Review -> Rework -> Ready / Human) ----
 
-    def _advance_pr_workflow(self, project: ProjectConfig, wf: PrWorkflow) -> Run | None:
-        if wf.state == PrWorkflowState.AWAITING_CI:
-            ci = self.tracker.get_pr_ci_status(project.repo, wf.pr_number)
+    def _advance_pr_lifecycle(self, project: ProjectConfig, lifecycle: PrLifecycle) -> Run | None:
+        if lifecycle.stage == PrStage.AWAITING_CI:
+            ci = self.tracker.get_pr_ci_status(project.repo, lifecycle.pr_number)
             if ci.status == CiStatus.PENDING:
                 return None
             if ci.status == CiStatus.FAILED:
-                wf.state = PrWorkflowState.NEEDS_REWORK
-                wf.feedback = f"GitHub CI checks failed:\n{ci.details}"
-                self.db.upsert_pr_workflow(wf)
+                lifecycle.stage = PrStage.NEEDS_REWORK
+                lifecycle.feedback = f"GitHub CI checks failed:\n{ci.details}"
             else:
-                wf.state = PrWorkflowState.AWAITING_REVIEW
-                self.db.upsert_pr_workflow(wf)
+                lifecycle.stage = PrStage.AWAITING_REVIEW
+            self.db.upsert_pr_lifecycle(lifecycle)
 
-        ticket = self.tracker.get_ticket(project.repo, wf.ticket_number)
+        ticket = self.tracker.get_ticket(project.repo, lifecycle.ticket_number)
         if ticket is None:
             return None
 
-        if wf.state == PrWorkflowState.AWAITING_REVIEW:
-            return self._run_cold_review(project, ticket, wf)
-        if wf.state == PrWorkflowState.NEEDS_REWORK:
-            return self._run_rework(project, ticket, wf)
+        if lifecycle.stage == PrStage.AWAITING_REVIEW:
+            return self._run_cold_review(project, ticket, lifecycle)
+        if lifecycle.stage == PrStage.NEEDS_REWORK:
+            return self._run_rework(project, ticket, lifecycle)
         return None
 
     def _run_cold_review(
-        self, project: ProjectConfig, ticket: Ticket, wf: PrWorkflow
+        self, project: ProjectConfig, ticket: Ticket, lifecycle: PrLifecycle
     ) -> Run | None:
-        provider, provider_config = self.select_provider(
-            TaskType.REVIEW, ticket, exclude_provider=wf.implement_provider
+        target = self._select_target(
+            TaskType.REVIEW,
+            ticket,
+            exclude_providers=[lifecycle.implement_provider],
+            allow_override=False,
         )
-        if provider is None or provider_config is None:
-            logger.warning("No available Provider for cold review on %s#%d", ticket.repo, ticket.number)
-            return None
-
-        worker_node_config, runner = self._select_worker_node()
-        if worker_node_config is None or runner is None:
+        if target is None:
             return None
 
         run_id = str(uuid.uuid4())
-        prompt = build_review_prompt(ticket)
         result, run = self._execute_run(
             run_id=run_id,
             project=project,
             ticket=ticket,
             task=TaskType.REVIEW,
-            provider=provider,
-            provider_config=provider_config,
-            worker_node_config=worker_node_config,
-            runner=runner,
-            branch_name=wf.branch,
-            prompt=prompt,
+            target=target,
+            branch_name=lifecycle.branch,
+            prompt=build_review_prompt(ticket),
             timeout_seconds=self.config.review_timeout_seconds,
             checkout_existing=True,
             summary_model=ReviewVerdict,
-            pr_number=wf.pr_number,
-            attempt=wf.rework_count + 1,
+            pr_number=lifecycle.pr_number,
+            attempt=lifecycle.rework_count + 1,
             release_on_failure=False,
         )
         if result is None or run is None:
@@ -212,54 +201,44 @@ class Orchestrator:
             f"### Spec\n{verdict.spec}\n\n"
             f"**Verdict:** {'PASS' if verdict.passed else 'FAIL'} — {verdict.summary}"
         )
-        self.tracker.add_pr_comment(project.repo, wf.pr_number, review_comment)
-        self.db.update_run_status(
-            run_id,
-            RunStatus.SUCCEEDED,
-            branch=wf.branch,
-            pr_number=wf.pr_number,
-            summary_artifact=verdict.model_dump(),
-        )
+        self.tracker.add_pr_comment(project.repo, lifecycle.pr_number, review_comment)
+        self._complete_run(run_id, lifecycle.branch, lifecycle.pr_number, verdict.model_dump())
 
         if verdict.passed:
-            self.tracker.mark_pr_ready(project.repo, wf.pr_number)
-            wf.state = PrWorkflowState.COMPLETED
-            wf.last_provider = provider.name
-            self.db.upsert_pr_workflow(wf)
-            logger.info("PR #%d passed cold review; marked Ready for Review", wf.pr_number)
+            self.tracker.mark_pr_ready(project.repo, lifecycle.pr_number)
+            lifecycle.stage = PrStage.COMPLETED
+            self.db.upsert_pr_lifecycle(lifecycle)
+            logger.info("PR #%d passed cold review; marked Ready for Review", lifecycle.pr_number)
         else:
-            wf.state = PrWorkflowState.NEEDS_REWORK
-            wf.last_provider = provider.name
-            wf.feedback = review_comment
-            self.db.upsert_pr_workflow(wf)
-            logger.info("PR #%d failed cold review; queued for rework", wf.pr_number)
+            lifecycle.stage = PrStage.NEEDS_REWORK
+            lifecycle.feedback = (
+                f"Standards:\n{verdict.standards}\n\nSpec:\n{verdict.spec}\n\nSummary: {verdict.summary}"
+            )
+            self.db.upsert_pr_lifecycle(lifecycle)
+            logger.info("PR #%d failed cold review; queued for rework", lifecycle.pr_number)
 
         return self.db.get_run(run_id)
 
     def _run_rework(
-        self, project: ProjectConfig, ticket: Ticket, wf: PrWorkflow
+        self, project: ProjectConfig, ticket: Ticket, lifecycle: PrLifecycle
     ) -> Run | None:
-        if wf.rework_count >= self.config.max_rework_cycles:
-            self._escalate_to_human(project, ticket, wf)
+        if lifecycle.rework_count >= self.config.max_rework_cycles:
+            self._escalate_to_human(project, ticket, lifecycle)
             return None
 
-        # Escalate by preferring a different Provider than the one that ran last when available
-        provider, provider_config = self.select_provider(
-            TaskType.REWORK, ticket, exclude_provider=wf.last_provider
+        target = self._select_target(
+            TaskType.REWORK,
+            ticket,
+            exclude_providers=lifecycle.tried_providers,
         )
-        if provider is None or provider_config is None:
-            logger.warning("No available Provider for rework on %s#%d", ticket.repo, ticket.number)
+        if target is None:
             return None
 
-        worker_node_config, runner = self._select_worker_node()
-        if worker_node_config is None or runner is None:
-            return None
-
-        attempt = wf.rework_count + 1
+        attempt = lifecycle.rework_count + 1
         run_id = str(uuid.uuid4())
         prompt = build_rework_prompt(
             ticket,
-            feedback=wf.feedback,
+            feedback=lifecycle.feedback,
             attempt=attempt,
             check_commands=project.check_commands,
         )
@@ -268,56 +247,56 @@ class Orchestrator:
             project=project,
             ticket=ticket,
             task=TaskType.REWORK,
-            provider=provider,
-            provider_config=provider_config,
-            worker_node_config=worker_node_config,
-            runner=runner,
-            branch_name=wf.branch,
+            target=target,
+            branch_name=lifecycle.branch,
             prompt=prompt,
             timeout_seconds=self.config.implement_timeout_seconds,
             checkout_existing=True,
             summary_model=RunSummary,
-            pr_number=wf.pr_number,
+            pr_number=lifecycle.pr_number,
             attempt=attempt,
             release_on_failure=False,
+            escalate_model=True,
         )
         if result is None or run is None:
-            # Non-rate-limit rework execution failure counts as a failed rework attempt
-            if run and run.status == RunStatus.FAILED and not self.db.is_provider_cooling(provider.name):
-                wf.rework_count = attempt
-                wf.last_provider = provider.name
-                if wf.rework_count >= self.config.max_rework_cycles:
-                    self._escalate_to_human(project, ticket, wf)
-                else:
-                    self.db.upsert_pr_workflow(wf)
+            if run and run.status == RunStatus.FAILED and not self.db.is_provider_cooling(target.provider.name):
+                self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
             return run
 
         assert isinstance(result.summary, RunSummary)
-        if not runner.push_branch(result.repo_dir, wf.branch):
-            wf.rework_count = attempt
-            self.db.upsert_pr_workflow(wf)
+        if not target.runner.push_branch(result.repo_dir, lifecycle.branch):
+            self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
             return self._fail_run(
-                run_id, ticket, f"Failed to push rework branch {wf.branch}", release_claim=False
+                run_id, ticket, f"Failed to push rework branch {lifecycle.branch}", release_claim=False
             )
 
-        self.db.update_run_status(
-            run_id,
-            RunStatus.SUCCEEDED,
-            branch=wf.branch,
-            pr_number=wf.pr_number,
-            summary_artifact=result.summary.model_dump(),
-        )
-        wf.rework_count = attempt
-        wf.last_provider = provider.name
-        wf.state = PrWorkflowState.AWAITING_CI
-        self.db.upsert_pr_workflow(wf)
+        self._complete_run(run_id, lifecycle.branch, lifecycle.pr_number, result.summary.model_dump())
+        self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.AWAITING_CI)
         return self.db.get_run(run_id)
 
-    def _escalate_to_human(
-        self, project: ProjectConfig, ticket: Ticket, wf: PrWorkflow
+    def _record_rework_attempt(
+        self,
+        project: ProjectConfig,
+        ticket: Ticket,
+        lifecycle: PrLifecycle,
+        attempt: int,
+        provider_name: str,
+        next_stage: PrStage,
     ) -> None:
-        wf.state = PrWorkflowState.READY_FOR_HUMAN
-        self.db.upsert_pr_workflow(wf)
+        lifecycle.rework_count = attempt
+        if provider_name not in lifecycle.tried_providers:
+            lifecycle.tried_providers.append(provider_name)
+        if next_stage == PrStage.NEEDS_REWORK and lifecycle.rework_count >= self.config.max_rework_cycles:
+            self._escalate_to_human(project, ticket, lifecycle)
+            return
+        lifecycle.stage = next_stage
+        self.db.upsert_pr_lifecycle(lifecycle)
+
+    def _escalate_to_human(
+        self, project: ProjectConfig, ticket: Ticket, lifecycle: PrLifecycle
+    ) -> None:
+        lifecycle.stage = PrStage.READY_FOR_HUMAN
+        self.db.upsert_pr_lifecycle(lifecycle)
         self.tracker.swap_label(
             project.repo,
             ticket.number,
@@ -328,17 +307,17 @@ class Orchestrator:
             project.repo,
             ticket.number,
             (
-                f"LocalOrchestra stopped after {wf.rework_count} rework cycle(s) on PR #{wf.pr_number} "
-                f"and moved this ticket to `ready-for-human`.\n\nLast feedback:\n{wf.feedback}"
+                f"LocalOrchestra stopped after {lifecycle.rework_count} rework cycle(s) on PR #{lifecycle.pr_number} "
+                f"and moved this ticket to `ready-for-human`.\n\nLast feedback:\n{lifecycle.feedback}"
             ),
         )
         self._release_ticket(ticket)
         logger.warning(
             "Ticket %s#%d escalated to ready-for-human after %d rework cycles",
-            project.repo, ticket.number, wf.rework_count,
+            project.repo, ticket.number, lifecycle.rework_count,
         )
 
-    # -- Shared Run execution & Provider/Node selection -----------------------
+    # -- Shared Run execution & target selection ------------------------------
 
     def _execute_run(
         self,
@@ -347,10 +326,7 @@ class Orchestrator:
         project: ProjectConfig,
         ticket: Ticket,
         task: TaskType,
-        provider: ProviderAdapter,
-        provider_config: ProviderConfig,
-        worker_node_config: WorkerNodeConfig,
-        runner: Runner,
+        target: _ExecutionTarget,
         branch_name: str,
         prompt: str,
         timeout_seconds: int,
@@ -359,14 +335,15 @@ class Orchestrator:
         pr_number: int | None = None,
         attempt: int = 1,
         release_on_failure: bool = True,
+        escalate_model: bool = False,
     ) -> tuple[RunnerResult | None, Run | None]:
         run = Run(
             id=run_id,
             repo=ticket.repo,
             ticket_number=ticket.number,
             task=task,
-            provider=provider.name,
-            worker_node=worker_node_config.name,
+            provider=target.provider.name,
+            worker_node=target.worker_node_config.name,
             branch=branch_name,
             pr_number=pr_number,
             attempt=attempt,
@@ -375,21 +352,29 @@ class Orchestrator:
         self.db.update_run_status(run_id, RunStatus.RUNNING)
 
         docker_image = project.docker_image or self.config.universal_docker_image
-        session_mount = provider.resolve_session_mount(provider_config, worker_node_config)
+        session_mount = target.provider.resolve_session_mount(
+            target.provider_config, target.worker_node_config
+        )
+        model_override = target.provider_config.rework_model if escalate_model else None
+        effort_override = target.provider_config.rework_effort if escalate_model else None
 
         logger.info(
             "Dispatching %s Run %s for %s#%d on %s via %s",
             task.value, run_id[:8], ticket.repo, ticket.number,
-            worker_node_config.name, provider.name,
+            target.worker_node_config.name, target.provider.name,
         )
 
-        result = runner.execute(
+        result = target.runner.execute(
             run_id=run_id,
             project=project,
             branch_name=branch_name,
             prompt=prompt,
-            provider_cmd=provider.build_container_command("/run/prompt.txt"),
-            provider_env=provider.build_env(worker_node_config),
+            provider_cmd=target.provider.build_container_command(
+                "/run/prompt.txt",
+                model_override=model_override,
+                effort_override=effort_override,
+            ),
+            provider_env=target.provider.build_env(target.worker_node_config),
             docker_image=docker_image,
             timeout_seconds=timeout_seconds,
             session_mount=session_mount,
@@ -399,7 +384,7 @@ class Orchestrator:
 
         try:
             if not result.success or result.summary is None:
-                parsed = provider.parse_result(
+                parsed = target.provider.parse_result(
                     result.returncode,
                     result.stdout,
                     result.stderr,
@@ -407,12 +392,13 @@ class Orchestrator:
                 )
                 if parsed.rate_limited:
                     until = parsed.reset_at or (
-                        datetime.now(timezone.utc) + timedelta(seconds=provider_config.cooldown_seconds)
+                        datetime.now(timezone.utc)
+                        + timedelta(seconds=target.provider_config.cooldown_seconds)
                     )
-                    self.db.set_cooldown(provider.name, until, parsed.error or "rate limited")
+                    self.db.set_cooldown(target.provider.name, until, parsed.error or "rate limited")
                     logger.warning(
                         "Provider %s rate-limited; cooling down until %s",
-                        provider.name, until.isoformat(),
+                        target.provider.name, until.isoformat(),
                     )
                 failed_run = self._fail_run(
                     run_id,
@@ -424,7 +410,18 @@ class Orchestrator:
             return result, self.db.get_run(run_id)
         finally:
             if result.workdir:
-                runner.cleanup_workdir(result.workdir)
+                target.runner.cleanup_workdir(result.workdir)
+
+    def _complete_run(
+        self, run_id: str, branch: str, pr_number: int, summary_artifact: dict
+    ) -> None:
+        self.db.update_run_status(
+            run_id,
+            RunStatus.SUCCEEDED,
+            branch=branch,
+            pr_number=pr_number,
+            summary_artifact=summary_artifact,
+        )
 
     def _fail_run(
         self, run_id: str, ticket: Ticket, error: str, *, release_claim: bool
@@ -435,33 +432,71 @@ class Orchestrator:
         logger.error("Run %s failed: %s", run_id[:8], error)
         return self.db.get_run(run_id)
 
+    def _select_target(
+        self,
+        task: TaskType,
+        ticket: Ticket,
+        *,
+        exclude_providers: list[str] | None = None,
+        allow_override: bool = True,
+    ) -> _ExecutionTarget | None:
+        provider, provider_config = self.select_provider(
+            task,
+            ticket,
+            exclude_providers=exclude_providers,
+            allow_override=allow_override,
+        )
+        if provider is None or provider_config is None:
+            logger.warning("No available Provider for %s on %s#%d", task.value, ticket.repo, ticket.number)
+            return None
+
+        worker_node_config, runner = self._select_worker_node()
+        if worker_node_config is None or runner is None:
+            logger.warning("No available Worker Node for %s#%d", ticket.repo, ticket.number)
+            return None
+
+        return _ExecutionTarget(
+            provider=provider,
+            provider_config=provider_config,
+            worker_node_config=worker_node_config,
+            runner=runner,
+        )
+
     def select_provider(
         self,
         task: TaskType,
         ticket: Ticket,
         *,
-        exclude_provider: str | None = None,
+        exclude_providers: list[str] | None = None,
+        allow_override: bool = True,
     ) -> tuple[ProviderAdapter | None, ProviderConfig | None]:
-        """Select an eligible Provider, honoring `provider:*` overrides and optional exclusion."""
+        """Select an eligible Provider, honoring overrides and progressive exclusion."""
         config_by_name = {pc.name: pc for pc in self.config.providers}
-        forced = _extract_provider_override(ticket)
+        forced = _extract_provider_override(ticket) if allow_override else None
         if forced is not None:
             return self._check_provider_eligible(forced, config_by_name)
 
         ranked_names = self.config.task_preferences.get(task) or [
             pc.name for pc in self.config.providers
         ]
+        excluded = set(exclude_providers or ())
 
-        # First pass: prefer Providers different from exclude_provider (cross-provider / escalation)
-        if exclude_provider:
+        # First pass: prefer Providers not in excluded (cross-provider review / rework escalation)
+        if excluded:
             for name in ranked_names:
-                if name == exclude_provider:
+                if name in excluded:
                     continue
                 adapter, pc = self._check_provider_eligible(name, config_by_name)
                 if adapter is not None:
                     return adapter, pc
 
-        # Second pass: allow exclude_provider as fallback if no alternative is eligible
+        # Second pass: reverse-walk excluded so most-recently-tried is avoided longest
+        for name in reversed(exclude_providers or ()):
+            if name in ranked_names:
+                adapter, pc = self._check_provider_eligible(name, config_by_name)
+                if adapter is not None:
+                    return adapter, pc
+
         for name in ranked_names:
             adapter, pc = self._check_provider_eligible(name, config_by_name)
             if adapter is not None:

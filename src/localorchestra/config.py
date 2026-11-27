@@ -29,6 +29,8 @@ class ProviderConfig(BaseModel):
     cli_command: str
     model: str | None = None
     effort: str | None = None
+    rework_model: str | None = None
+    rework_effort: str | None = None
     max_concurrent: int = 1
     cooldown_seconds: int = 1800
     session_dir: str | None = None

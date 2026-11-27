@@ -46,8 +46,8 @@ class CiStatus(str, enum.Enum):
     FAILED = "failed"
 
 
-class PrWorkflowState(str, enum.Enum):
-    """Lifecycle state of an open PR workflow managed by the Orchestrator."""
+class PrStage(str, enum.Enum):
+    """Lifecycle stage of an open PR managed by the Orchestrator."""
 
     AWAITING_CI = "awaiting_ci"
     AWAITING_REVIEW = "awaiting_review"
@@ -102,7 +102,7 @@ class CiCheckResult(BaseModel):
     details: str = ""
 
 
-class PrWorkflow(BaseModel):
+class PrLifecycle(BaseModel):
     """Persisted post-Draft-PR state for one ticket."""
 
     repo: str
@@ -110,8 +110,8 @@ class PrWorkflow(BaseModel):
     pr_number: int
     branch: str
     implement_provider: str
-    last_provider: str
-    state: PrWorkflowState
+    tried_providers: list[str] = Field(default_factory=list)
+    stage: PrStage
     rework_count: int = 0
     feedback: str = ""
 
