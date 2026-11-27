@@ -202,6 +202,23 @@ class Database:
             ).fetchone()
             return int(row[0])
 
+    def abort_stale_runs(self) -> list[Run]:
+        """Mark all queued/running Runs as aborted during crash recovery."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE status IN ('queued', 'running')"
+            ).fetchall()
+            stale = [_row_to_run(r) for r in rows]
+            if stale:
+                now = _now_str()
+                self._conn.execute(
+                    "UPDATE runs SET status = 'aborted', finished_at = ?, error = 'crash recovery' "
+                    "WHERE status IN ('queued', 'running')",
+                    (now,),
+                )
+                self._conn.commit()
+            return stale
+
     def count_active_runs_on_node(self, worker_node: str) -> int:
         return self._count_active_runs("worker_node", worker_node)
 

@@ -8,6 +8,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
+from pathlib import Path
 from typing import Callable
 
 from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
@@ -89,6 +90,36 @@ class Orchestrator:
         self.runners = runners
         self._daemon_pool: ThreadPoolExecutor | None = None
         self._inflight: list[Future[Run | None]] = []
+
+    def recover_on_startup(self) -> list[Run]:
+        """Abort stale running/queued Runs, remove orphaned containers, and release un-PR'd tickets."""
+        aborted = self.db.abort_stale_runs()
+        stale_ids = {r.id for r in aborted}
+
+        for node_name, runner in self.runners.items():
+            try:
+                removed = runner.cleanup_orphaned_containers(stale_ids or None)
+                if removed:
+                    logger.info("Removed %d orphaned container(s) on %s", len(removed), node_name)
+            except Exception as exc:
+                logger.warning("Orphan cleanup failed on %s: %s", node_name, exc)
+
+        for run in aborted:
+            lifecycle = self.db.get_pr_lifecycle(run.repo, run.ticket_number)
+            # Release claim/assignee only if no PR lifecycle exists yet so we never open duplicate PRs
+            if lifecycle is None:
+                self.db.release_claim(run.repo, run.ticket_number)
+                try:
+                    self.tracker.remove_assignee(
+                        run.repo, run.ticket_number, self.tracker.assignee_name
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to clear assignee on %s#%d during recovery: %s",
+                        run.repo, run.ticket_number, exc,
+                    )
+
+        return aborted
 
     def tick(self, *, wait: bool = True) -> list[Run]:
         """Poll all repositories fairly, reserve slots, and execute Runs concurrently.
@@ -508,6 +539,7 @@ class Orchestrator:
             checkout_existing=ctx.checkout_existing,
             summary_model=ctx.summary_model,
         )
+        self._write_run_log(ctx.run_id, result)
 
         if not result.success or result.summary is None:
             try:
@@ -539,6 +571,20 @@ class Orchestrator:
                     ctx.target.runner.cleanup_workdir(result.workdir)
 
         return result, self.db.get_run(ctx.run_id)
+
+    def _write_run_log(self, run_id: str, result: RunnerResult) -> None:
+        if not self.config.log_dir:
+            return
+        log_path = Path(self.config.log_dir) / f"{run_id}.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        parts = [f"returncode={result.returncode}"]
+        if result.error:
+            parts.append(f"error={result.error}")
+        if result.stdout:
+            parts.append(f"--- STDOUT ---\n{result.stdout}")
+        if result.stderr:
+            parts.append(f"--- STDERR ---\n{result.stderr}")
+        log_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
 
     def _complete_run(
         self, run_id: str, branch: str, pr_number: int, summary_artifact: dict

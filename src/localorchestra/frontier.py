@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from localorchestra.db import Database
-from localorchestra.models import Ticket
+from localorchestra.models import PrStage, Ticket
 from localorchestra.tracker import TicketTracker
 
 
@@ -32,6 +32,9 @@ def compute_frontier(
         if ticket.assignee is not None:
             continue
         if db.is_claimed(repo, ticket.number) or db.has_active_run(repo, ticket.number):
+            continue
+        lifecycle = db.get_pr_lifecycle(repo, ticket.number)
+        if lifecycle is not None and lifecycle.stage != PrStage.READY_FOR_HUMAN:
             continue
         if tracker.get_open_blocker_count(repo, ticket.number) > 0:
             continue
