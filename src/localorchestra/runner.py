@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shlex
 import subprocess
 import threading
 from abc import ABC, abstractmethod
@@ -13,13 +15,21 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from localorchestra.config import ProjectConfig, WorkerNodeConfig
-from localorchestra.models import ReviewVerdict, RunSummary, SessionMount
+from localorchestra.models import NodeTelemetry, ReviewVerdict, RunSummary, SessionMount
 
 logger = logging.getLogger(__name__)
 
+_TELEMETRY_SHELL = (
+    "if ! docker info >/dev/null 2>&1; then exit 2; fi; "
+    "ram=$(awk '/MemAvailable:/ {printf \"%d\", $2/1024}' /proc/meminfo); "
+    "load=$(cut -d' ' -f1 /proc/loadavg); "
+    "cnt=$(docker ps -q --filter label=orchestrator-run-id | wc -l); "
+    "printf 'ORCH_TEL:%s|%s|%s\\n' \"$ram\" \"$load\" \"$cnt\""
+)
+
 
 class Transport(ABC):
-    """Execute commands and write files on a Worker Node."""
+    """Execute commands, write files, and probe telemetry on a Worker Node."""
 
     @abstractmethod
     def exec(
@@ -30,6 +40,10 @@ class Transport(ABC):
     @abstractmethod
     def write_file(self, remote_path: str, content: str) -> None:
         """Write a text file onto the Worker Node."""
+
+    @abstractmethod
+    def get_telemetry(self) -> NodeTelemetry:
+        """Probe live health of the Worker Node."""
 
 
 class LocalTransport(Transport):
@@ -44,6 +58,122 @@ class LocalTransport(Transport):
         path = Path(remote_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+
+    def get_telemetry(self) -> NodeTelemetry:
+        free_mb = 0
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        free_mb = int(line.split()[1]) // 1024
+                        break
+        except OSError:
+            pass
+
+        load_1m = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0.0
+        active = 0
+        docker_ready = False
+        try:
+            res = subprocess.run(
+                ["docker", "ps", "-q", "--filter", "label=orchestrator-run-id"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if res.returncode == 0:
+                docker_ready = True
+                active = len([ln for ln in res.stdout.splitlines() if ln.strip()])
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+        return NodeTelemetry(
+            reachable=True,
+            docker_ready=docker_ready,
+            free_ram_mb=free_mb,
+            load_avg_1m=load_1m,
+            active_containers=active,
+        )
+
+
+class SshTransport(Transport):
+    """Execute commands on a remote Worker Node over generic SSH (LAN or Tailscale)."""
+
+    def __init__(
+        self,
+        address: str,
+        *,
+        fallback_address: str | None = None,
+        user: str | None = None,
+        port: int = 22,
+        key_path: str | None = None,
+        connect_timeout: int = 5,
+    ) -> None:
+        self._addresses = [a for a in (address, fallback_address) if a]
+        self._active_address = self._addresses[0]
+        self._user = user
+        self._port = port
+        self._key_path = key_path
+        self._connect_timeout = connect_timeout
+
+    def _base_ssh_cmd(self, address: str | None = None) -> list[str]:
+        addr = address or self._active_address
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", f"ConnectTimeout={self._connect_timeout}",
+            "-p", str(self._port),
+        ]
+        if self._key_path:
+            cmd.extend(["-i", str(Path(self._key_path).expanduser())])
+        target = f"{self._user}@{addr}" if self._user else addr
+        cmd.append(target)
+        return cmd
+
+    def exec(
+        self, cmd: list[str], *, cwd: str | None = None, timeout: int = 60
+    ) -> subprocess.CompletedProcess[str]:
+        remote_cmd = shlex.join(cmd)
+        if cwd:
+            remote_cmd = f"cd {shlex.quote(cwd)} && {remote_cmd}"
+        ssh_cmd = [*self._base_ssh_cmd(), remote_cmd]
+        return subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
+
+    def write_file(self, remote_path: str, content: str) -> None:
+        parent = shlex.quote(str(Path(remote_path).parent))
+        target = shlex.quote(remote_path)
+        ssh_cmd = [*self._base_ssh_cmd(), f"mkdir -p {parent} && cat > {target}"]
+        subprocess.run(ssh_cmd, input=content, capture_output=True, text=True, check=True, timeout=30)
+
+    def get_telemetry(self) -> NodeTelemetry:
+        for addr in self._addresses:
+            self._active_address = addr
+            try:
+                res = self.exec(["sh", "-c", _TELEMETRY_SHELL], timeout=self._connect_timeout + 5)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if res.returncode == 2:
+                return NodeTelemetry(reachable=True, docker_ready=False)
+            if res.returncode == 0:
+                return _parse_telemetry_line(res.stdout)
+        return NodeTelemetry(reachable=False, docker_ready=False)
+
+
+def _parse_telemetry_line(raw: str) -> NodeTelemetry:
+    for line in raw.splitlines():
+        if line.startswith("ORCH_TEL:"):
+            parts = line[len("ORCH_TEL:") :].strip().split("|")
+            if len(parts) == 3:
+                try:
+                    return NodeTelemetry(
+                        reachable=True,
+                        docker_ready=True,
+                        free_ram_mb=int(parts[0].strip()),
+                        load_avg_1m=float(parts[1].strip()),
+                        active_containers=int(parts[2].strip()),
+                    )
+                except ValueError:
+                    break
+    return NodeTelemetry(reachable=False, docker_ready=False)
 
 
 @dataclass
@@ -64,6 +194,10 @@ class RunnerResult:
 
 class Runner(ABC):
     """Manages disposable Runner containers on a Worker Node."""
+
+    @abstractmethod
+    def get_telemetry(self) -> NodeTelemetry:
+        """Probe live health of the underlying Worker Node."""
 
     @abstractmethod
     def prepare_mirror(self, project: ProjectConfig) -> str:
@@ -115,6 +249,9 @@ class DockerRunner(Runner):
         self._node = node_config
         self._locks_guard = threading.Lock()
         self._mirror_locks: dict[str, threading.Lock] = {}
+
+    def get_telemetry(self) -> NodeTelemetry:
+        return self._transport.get_telemetry()
 
     def _get_mirror_lock(self, mirror_path: str) -> threading.Lock:
         with self._locks_guard:
@@ -175,7 +312,6 @@ class DockerRunner(Runner):
         if clone_res.returncode != 0:
             raise RuntimeError(f"git clone --local failed: {clone_res.stderr}")
 
-        # Point origin back to upstream so push/fetch outside container targets remote
         self._transport.exec(
             ["git", "-C", repo_dir, "remote", "set-url", "origin", self._clone_source(project)]
         )
@@ -185,7 +321,6 @@ class DockerRunner(Runner):
                 ["git", "-C", repo_dir, "checkout", "-B", branch_name, f"origin/{branch_name}"]
             )
             if checkout_res.returncode != 0:
-                # Fallback: fetch directly from upstream when remote ref wasn't in local clone tracking
                 fetch_res = self._transport.exec(
                     ["git", "-C", repo_dir, "fetch", "origin", branch_name],
                     timeout=60,
@@ -247,7 +382,16 @@ class DockerRunner(Runner):
         ]
         if session_mount:
             snapshot_dir = f"{workdir}/session"
-            cp_res = self._transport.exec(["cp", "-a", session_mount.node_dir, snapshot_dir], timeout=30)
+            # Expand leading ~/ on the target Worker Node so remote usernames work accurately
+            node_dir_expr = (
+                '"$HOME"/' + shlex.quote(session_mount.node_dir[2:])
+                if session_mount.node_dir.startswith("~/")
+                else shlex.quote(session_mount.node_dir)
+            )
+            cp_res = self._transport.exec(
+                ["sh", "-lc", f"cp -a {node_dir_expr} {shlex.quote(snapshot_dir)}"],
+                timeout=30,
+            )
             if cp_res.returncode != 0:
                 return RunnerResult(
                     success=False,
@@ -344,6 +488,27 @@ class DockerRunner(Runner):
             self._transport.exec(["rm", "-rf", workdir], timeout=30)
 
 
+def build_runners(configs: list[WorkerNodeConfig]) -> dict[str, Runner]:
+    """Instantiate Runners for configured local and SSH Worker Nodes."""
+    runners: dict[str, Runner] = {}
+    for nc in configs:
+        if nc.transport == "local":
+            runners[nc.name] = DockerRunner(LocalTransport(), nc)
+        elif nc.transport == "ssh":
+            primary = nc.address or nc.tailscale_address
+            assert primary is not None
+            fallback = nc.tailscale_address if nc.address else None
+            transport = SshTransport(
+                primary,
+                fallback_address=fallback,
+                user=nc.ssh_user,
+                port=nc.ssh_port,
+                key_path=nc.ssh_key_path,
+            )
+            runners[nc.name] = DockerRunner(transport, nc)
+    return runners
+
+
 class FakeTransport(Transport):
     """Deterministic transport for tests at the Transport seam."""
 
@@ -352,9 +517,13 @@ class FakeTransport(Transport):
         *,
         container_summary: dict | None = None,
         timeout_on_docker: bool = False,
+        telemetry: NodeTelemetry | None = None,
     ) -> None:
         self._container_summary = container_summary
         self._timeout_on_docker = timeout_on_docker
+        self._telemetry = telemetry or NodeTelemetry(
+            reachable=True, free_ram_mb=8192, load_avg_1m=0.4, active_containers=0
+        )
         self.commands: list[list[str]] = []
         self.written_files: dict[str, str] = {}
 
@@ -377,6 +546,9 @@ class FakeTransport(Transport):
     def write_file(self, remote_path: str, content: str) -> None:
         self.written_files[remote_path] = content
 
+    def get_telemetry(self) -> NodeTelemetry:
+        return self._telemetry
+
 
 class FakeRunner(Runner):
     """Deterministic runner for tests at the Runner seam."""
@@ -388,14 +560,21 @@ class FakeRunner(Runner):
         push_succeed: bool = True,
         missing_summary: bool = False,
         review_verdict: ReviewVerdict | None = None,
+        telemetry: NodeTelemetry | None = None,
     ) -> None:
         self._succeed = succeed
         self._push_succeed = push_succeed
         self._missing_summary = missing_summary
         self._review_verdict = review_verdict
+        self.telemetry = telemetry or NodeTelemetry(
+            reachable=True, free_ram_mb=8192, load_avg_1m=0.5, active_containers=0
+        )
         self.executions: list[dict] = []
         self.pushed_branches: list[tuple[str, str]] = []
         self.cleaned_workdirs: list[str] = []
+
+    def get_telemetry(self) -> NodeTelemetry:
+        return self.telemetry
 
     def prepare_mirror(self, project: ProjectConfig) -> str:
         return f"/tmp/mirror/{project.repo}.git"

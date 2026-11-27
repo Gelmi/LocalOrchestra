@@ -647,12 +647,17 @@ class Orchestrator:
         return adapter, pc
 
     def _select_worker_node(self) -> tuple[WorkerNodeConfig | None, Runner | None]:
-        for node in self.config.worker_nodes:
+        for node in sorted(self.config.worker_nodes, key=lambda n: n.priority):
             if self.db.count_active_runs_on_node(node.name) >= node.max_concurrent:
                 continue
             runner = self.runners.get(node.name)
-            if runner:
-                return node, runner
+            if runner is None:
+                continue
+            telemetry = runner.get_telemetry()
+            if not node.can_accept(telemetry):
+                logger.info("Worker Node %s skipped by telemetry gate (%s)", node.name, telemetry)
+                continue
+            return node, runner
         return None, None
 
     def _release_ticket(self, ticket: Ticket) -> None:
