@@ -5,7 +5,6 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
 from localorchestra.db import Database
@@ -63,7 +62,7 @@ class Orchestrator:
         """Claim, execute, push, and open Draft PR for a single ticket."""
         run_id = str(uuid.uuid4())
 
-        provider, provider_config = self._select_provider(TaskType.IMPLEMENT, ticket)
+        provider, provider_config = self.select_provider(TaskType.IMPLEMENT, ticket)
         if provider is None or provider_config is None:
             logger.warning("No available Provider for %s#%d", ticket.repo, ticket.number)
             return None
@@ -99,18 +98,7 @@ class Orchestrator:
 
         prompt = build_implement_prompt(ticket, check_commands=project.check_commands)
         docker_image = project.docker_image or self.config.universal_docker_image
-
-        session_mount: tuple[str, str] | None = None
-        if provider_config.session_dir:
-            container_dir = (
-                provider_config.container_session_dir
-                or provider.default_container_session_dir
-            )
-            if container_dir:
-                session_mount = (
-                    str(Path(provider_config.session_dir).expanduser()),
-                    container_dir,
-                )
+        session_mount = provider.resolve_session_mount(provider_config, worker_node_config)
 
         logger.info(
             "Dispatching Run %s for %s#%d on %s via %s",
@@ -123,15 +111,20 @@ class Orchestrator:
             branch_name=branch_name,
             prompt=prompt,
             provider_cmd=provider.build_container_command("/run/prompt.txt"),
-            provider_env=provider.build_env(),
+            provider_env=provider.build_env(worker_node_config),
             docker_image=docker_image,
             timeout_seconds=self.config.implement_timeout_seconds,
-            session_dir_mount=session_mount,
+            session_mount=session_mount,
         )
 
         try:
             if not result.success or result.summary is None:
-                parsed = provider.parse_result(result.returncode, result.stdout, result.stderr)
+                parsed = provider.parse_result(
+                    result.returncode,
+                    result.stdout,
+                    result.stderr,
+                    missing_summary=result.summary is None,
+                )
                 if parsed.rate_limited:
                     until = parsed.reset_at or (
                         datetime.now(timezone.utc) + timedelta(seconds=provider_config.cooldown_seconds)
@@ -173,7 +166,7 @@ class Orchestrator:
         logger.error("Run %s failed: %s", run_id[:8], error)
         return self.db.get_run(run_id)
 
-    def _select_provider(
+    def select_provider(
         self, task: TaskType, ticket: Ticket
     ) -> tuple[ProviderAdapter | None, ProviderConfig | None]:
         """Select an eligible Provider using `provider:*` override or Task matrix."""

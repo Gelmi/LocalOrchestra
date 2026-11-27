@@ -60,6 +60,13 @@ class RunSummary(BaseModel):
     typecheck_passed: bool = False
 
 
+class SessionMount(BaseModel):
+    """Isolated session directory snapshot mounted into a Runner container."""
+
+    node_dir: str
+    container_dir: str
+
+
 class Run(BaseModel):
     """Record of a single Task execution."""
 

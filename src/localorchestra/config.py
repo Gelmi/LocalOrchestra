@@ -37,6 +37,15 @@ class ProviderConfig(BaseModel):
     enabled: bool = True
 
 
+class ProviderCredentialsConfig(BaseModel):
+    """Per-Worker-Node credentials override for a Provider."""
+
+    env: dict[str, str] = Field(default_factory=dict)
+    env_vars: list[str] = Field(default_factory=list)
+    session_dir: str | None = None
+    container_session_dir: str | None = None
+
+
 class WorkerNodeConfig(BaseModel):
     """A physical or virtual environment (such as the Proxmox LXC) that hosts Runners."""
 
@@ -45,6 +54,7 @@ class WorkerNodeConfig(BaseModel):
     max_concurrent: int = 1
     mirror_base: str = "/var/cache/orchestrator/repos"
     cache_base: str = "/var/cache/orchestrator/caches"
+    provider_credentials: dict[str, ProviderCredentialsConfig] = Field(default_factory=dict)
 
 
 class OrchestratorConfig(BaseModel):

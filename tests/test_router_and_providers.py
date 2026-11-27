@@ -9,10 +9,11 @@ from localorchestra.config import (
     OrchestratorConfig,
     ProjectConfig,
     ProviderConfig,
+    ProviderCredentialsConfig,
     WorkerNodeConfig,
 )
 from localorchestra.db import Database
-from localorchestra.models import RunStatus, TaskType, Ticket, TicketState
+from localorchestra.models import RunStatus, SessionMount, TaskType, Ticket, TicketState
 from localorchestra.orchestrator import Orchestrator
 from localorchestra.provider import (
     AgyGeminiAdapter,
@@ -20,12 +21,13 @@ from localorchestra.provider import (
     CodexAdapter,
     FakeProvider,
     OpenCodeAdapter,
+    build_provider_adapters,
 )
-from localorchestra.runner import DockerRunner, FakeRunner, FakeTransport
+from localorchestra.runner import DockerRunner, FakeRunner, FakeTransport, RunnerResult
 from localorchestra.tracker import FakeTracker
 
 
-def test_all_four_provider_adapters_normalize_commands_and_rate_limits() -> None:
+def test_all_four_provider_adapters_normalize_commands_json_and_rate_limits() -> None:
     adapters = [
         ClaudeAdapter(),
         AgyGeminiAdapter(model="gemini-3-pro", effort="high"),
@@ -44,9 +46,51 @@ def test_all_four_provider_adapters_normalize_commands_and_rate_limits() -> None
         assert limited.rate_limited is True
         assert limited.reset_at == datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
 
+        # Even if a CLI exits 0 with a JSON error / rate-limit and no summary.json, detect it
+        zero_exit_limited = adapter.parse_result(
+            0,
+            '{"is_error": true, "result": "429 rate limit exceeded"}',
+            "",
+            missing_summary=True,
+        )
+        assert zero_exit_limited.success is False
+        assert zero_exit_limited.rate_limited is True
+        assert zero_exit_limited.parsed_json is not None
+
         normal_err = adapter.parse_result(1, "", "Test assertion failed")
         assert normal_err.success is False
         assert normal_err.rate_limited is False
+
+
+def test_router_selects_providers_across_implement_review_and_rework() -> None:
+    db = Database(":memory:")
+    config = OrchestratorConfig(
+        projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
+        providers=[
+            ProviderConfig(name="claude", cli_command="claude"),
+            ProviderConfig(name="agy-gemini", cli_command="agy"),
+            ProviderConfig(name="codex", cli_command="codex"),
+        ],
+        worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+        task_preferences={
+            TaskType.IMPLEMENT: ["claude", "agy-gemini"],
+            TaskType.REVIEW: ["agy-gemini", "claude"],
+            TaskType.REWORK: ["codex", "claude"],
+        },
+    )
+    orch = Orchestrator(
+        config=config,
+        db=db,
+        tracker=FakeTracker(),
+        providers=build_provider_adapters(config.providers),
+        runners={"local-lxc": FakeRunner()},
+    )
+    ticket = Ticket(repo="Gelmi/DemoRepo", number=1, title="Task routing")
+
+    assert orch.select_provider(TaskType.IMPLEMENT, ticket)[0].name == "claude"  # type: ignore[union-attr]
+    assert orch.select_provider(TaskType.REVIEW, ticket)[0].name == "agy-gemini"  # type: ignore[union-attr]
+    assert orch.select_provider(TaskType.REWORK, ticket)[0].name == "codex"  # type: ignore[union-attr]
+    db.close()
 
 
 def test_router_respects_task_matrix_slots_and_cooldown_fallback() -> None:
@@ -66,60 +110,55 @@ def test_router_respects_task_matrix_slots_and_cooldown_fallback() -> None:
     config = OrchestratorConfig(
         projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
         providers=[
-            ProviderConfig(name="claude", cli_command="claude", max_concurrent=1, cooldown_seconds=1800),
+            ProviderConfig(name="claude-work", cli_command="claude", max_concurrent=1, cooldown_seconds=1800),
             ProviderConfig(name="agy-gemini", cli_command="agy", max_concurrent=1),
-            ProviderConfig(name="codex", cli_command="codex", max_concurrent=1),
         ],
         worker_nodes=[WorkerNodeConfig(name="local-lxc", max_concurrent=2)],
         task_preferences={
-            TaskType.IMPLEMENT: ["claude", "agy-gemini", "codex"],
-            TaskType.REVIEW: ["agy-gemini", "claude"],
+            TaskType.IMPLEMENT: ["claude-work", "agy-gemini"],
         },
     )
 
-    # First tick: claude fails with rate_limit -> triggers cooldown & releases claim
-    claude_limited = FakeProvider("claude", succeed=False, rate_limited=True)
-    agy_ok = FakeProvider("agy-gemini", succeed=True)
-    codex_ok = FakeProvider("codex", succeed=True)
-
-    # FakeRunner returns failure matching claude_limited on first execution, then succeeds
     class SequenceRunner(FakeRunner):
         def __init__(self) -> None:
             super().__init__(succeed=True)
             self.fail_first = True
 
-        def execute(self, **kwargs):  # type: ignore[override]
+        def execute(self, **kwargs) -> RunnerResult:  # type: ignore[override]
             if self.fail_first:
                 self.fail_first = False
-                self.executions.append({"run_id": kwargs["run_id"], "provider_cmd": kwargs["provider_cmd"]})
-                return type(super().execute(**kwargs))(
+                self.executions.append({"run_id": kwargs["run_id"]})
+                # Simulate exit 0 without summary.json and JSON rate-limit on stdout
+                return RunnerResult(
                     success=False,
-                    error="429 rate limit",
-                    stderr="Error: 429 rate limit exceeded",
-                    returncode=1,
+                    error="Invalid or missing /run/summary.json",
+                    stdout='{"is_error": true, "result": "429 rate limit exceeded"}',
+                    returncode=0,
                     workdir=f"/tmp/work/{kwargs['run_id']}",
                     repo_dir=f"/tmp/work/{kwargs['run_id']}/repo",
                 )
             return super().execute(**kwargs)
 
     runner = SequenceRunner()
+    adapters = build_provider_adapters(config.providers)
+    assert adapters["claude-work"].name == "claude-work"
+
     orch = Orchestrator(
         config=config,
         db=db,
         tracker=tracker,
-        providers={"claude": claude_limited, "agy-gemini": agy_ok, "codex": codex_ok},
+        providers=adapters,
         runners={"local-lxc": runner},
     )
 
     first_runs = orch.tick()
     assert len(first_runs) == 1
     assert first_runs[0].status == RunStatus.FAILED
-    assert first_runs[0].provider == "claude"
-    assert db.is_provider_cooling("claude") is True
+    assert first_runs[0].provider == "claude-work"
+    assert db.is_provider_cooling("claude-work") is True
     assert db.is_claimed("Gelmi/DemoRepo", 101) is False
     assert tracker.tickets[("Gelmi/DemoRepo", 101)].assignee is None
 
-    # Second tick: claude is cooling -> agy-gemini automatically picks up ticket #101
     second_runs = orch.tick()
     assert len(second_runs) == 1
     assert second_runs[0].status == RunStatus.SUCCEEDED
@@ -158,12 +197,10 @@ def test_provider_label_override_forces_provider_and_defers_when_cooling() -> No
         runners={"local-lxc": runner},
     )
 
-    # Put forced provider 'codex' in cooldown -> must defer cleanly, NOT fall back to claude
     db.set_cooldown("codex", datetime.now(timezone.utc) + timedelta(minutes=15), "quota")
     assert orch.tick() == []
     assert runner.executions == []
 
-    # Clear cooldown -> codex runs despite claude ranking higher in matrix
     db.clear_cooldown("codex")
     runs = orch.tick()
     assert len(runs) == 1
@@ -199,11 +236,10 @@ def test_session_directory_mounts_isolated_per_run_snapshot(tmp_path: Path) -> N
         provider_env={},
         docker_image="localorchestra-runner:latest",
         timeout_seconds=600,
-        session_dir_mount=(str(node_session), "/root/.gemini"),
+        session_mount=SessionMount(node_dir=str(node_session), container_dir="/root/.gemini"),
     )
 
     assert res.success is True
-    # Snapshot copied to workdir/session and mounted instead of the shared node directory
     assert any(
         cmd[:2] == ["cp", "-a"] and str(node_session) in cmd[2]
         for cmd in transport.commands
@@ -214,42 +250,57 @@ def test_session_directory_mounts_isolated_per_run_snapshot(tmp_path: Path) -> N
     assert f"{node_session}:/root/.gemini" not in cmd_str
 
 
-def test_orchestrator_forwards_provider_session_dir_to_runner(tmp_path: Path) -> None:
+def test_worker_node_provider_credentials_supply_env_and_session_mount(tmp_path: Path) -> None:
     db = Database(":memory:")
     tracker = FakeTracker()
     tracker.add_ticket(
         Ticket(
             repo="Gelmi/DemoRepo",
             number=103,
-            title="Use session snapshot",
+            title="Node scoped credentials",
             labels=[TicketState.READY_FOR_AGENT.value],
         ),
         open_blockers=0,
     )
-    session_dir = tmp_path / "gemini-session"
-    session_dir.mkdir()
+    node_session = tmp_path / "node-gemini"
+    node_session.mkdir()
     config = OrchestratorConfig(
         projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
         providers=[
             ProviderConfig(
                 name="agy-gemini",
                 cli_command="agy",
-                session_dir=str(session_dir),
+                session_dir="/global/fallback/gemini",
             )
         ],
-        worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+        worker_nodes=[
+            WorkerNodeConfig(
+                name="workstation-1",
+                provider_credentials={
+                    "agy-gemini": ProviderCredentialsConfig(
+                        env={"GEMINI_API_KEY": "node-secret", "GH_TOKEN": "must-not-leak"},
+                        session_dir=str(node_session),
+                    )
+                },
+            )
+        ],
     )
     runner = FakeRunner()
     orch = Orchestrator(
         config=config,
         db=db,
         tracker=tracker,
-        providers={"agy-gemini": AgyGeminiAdapter()},
-        runners={"local-lxc": runner},
+        providers=build_provider_adapters(config.providers),
+        runners={"workstation-1": runner},
     )
 
     runs = orch.tick()
 
     assert len(runs) == 1
-    assert runner.executions[0]["session_dir_mount"] == (str(session_dir), "/root/.gemini")
+    exec_call = runner.executions[0]
+    assert exec_call["session_mount"] == SessionMount(
+        node_dir=str(node_session),
+        container_dir="/root/.gemini",
+    )
+    assert exec_call["provider_env"] == {"GEMINI_API_KEY": "node-secret"}
     db.close()
