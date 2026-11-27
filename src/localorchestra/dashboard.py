@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,10 +14,49 @@ from fastapi.templating import Jinja2Templates
 
 from localorchestra.config import OrchestratorConfig
 from localorchestra.db import Database
-from localorchestra.models import Run, RunStatus
+from localorchestra.models import NodeTelemetry, PrStage, Run, RunStatus
 from localorchestra.runner import Runner
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
+_TELEMETRY_TTL_SECONDS = 5.0
+
+
+class _TelemetryCache:
+    """Probes Worker Nodes concurrently with a short TTL so HTTP handlers stay non-blocking."""
+
+    def __init__(self, runners: dict[str, Runner], ttl_seconds: float = _TELEMETRY_TTL_SECONDS) -> None:
+        self._runners = runners
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._cached: dict[str, tuple[float, NodeTelemetry]] = {}
+
+    def get_all(self) -> dict[str, NodeTelemetry]:
+        now = time.monotonic()
+        stale: dict[str, Runner] = {}
+        result: dict[str, NodeTelemetry] = {}
+        with self._lock:
+            for name, runner in self._runners.items():
+                entry = self._cached.get(name)
+                if entry is not None and (now - entry[0]) < self._ttl:
+                    result[name] = entry[1]
+                else:
+                    stale[name] = runner
+
+        if stale:
+            with ThreadPoolExecutor(max_workers=len(stale)) as pool:
+                futs = {pool.submit(r.get_telemetry): name for name, r in stale.items()}
+                probed: dict[str, NodeTelemetry] = {}
+                for fut, name in futs.items():
+                    try:
+                        probed[name] = fut.result(timeout=10)
+                    except Exception:
+                        probed[name] = NodeTelemetry(reachable=False, docker_ready=False)
+            ts = time.monotonic()
+            with self._lock:
+                for name, tel in probed.items():
+                    self._cached[name] = (ts, tel)
+                    result[name] = tel
+        return result
 
 
 def create_dashboard_app(
@@ -25,63 +67,82 @@ def create_dashboard_app(
     """Create the FastAPI ASGI application serving the live Web Dashboard."""
     app = FastAPI(title="LocalOrchestra Dashboard")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+    telemetry_cache = _TelemetryCache(runners)
 
     def _queue_context() -> dict:
         cached = db.get_cached_tickets_by_repo()
         lifecycles = db.list_all_pr_lifecycles()
         lifecycle_by_key = {(lc.repo, lc.ticket_number): lc for lc in lifecycles}
+        escalated = db.list_escalated_tickets()
 
-        frontier_items: list[dict] = []
+        eligible: list[dict] = []
+        blocked: list[dict] = []
+        active: list[dict] = []
+
         for project in config.projects:
             for ticket in cached.get(project.repo, []):
-                lc = lifecycle_by_key.get((project.repo, ticket.number))
-                frontier_items.append(
+                entry = {
+                    "repo": project.repo,
+                    "number": ticket.number,
+                    "title": ticket.title,
+                    "open_blockers": ticket.open_blockers,
+                    "issue_url": _issue_url(project.repo, ticket.number),
+                }
+                if db.has_active_run(project.repo, ticket.number) or db.is_claimed(project.repo, ticket.number):
+                    active.append(entry)
+                elif ticket.open_blockers > 0:
+                    blocked.append(entry)
+                elif ticket.assignee is None and (project.repo, ticket.number) not in lifecycle_by_key:
+                    eligible.append(entry)
+
+        review_ready = [_format_lifecycle(lc) for lc in lifecycles if lc.stage == PrStage.COMPLETED]
+        in_progress_prs = [
+            _format_lifecycle(lc)
+            for lc in lifecycles
+            if lc.stage in (PrStage.AWAITING_CI, PrStage.AWAITING_REVIEW, PrStage.NEEDS_REWORK)
+        ]
+        ready_for_human = [_format_lifecycle(lc) for lc in lifecycles if lc.stage == PrStage.READY_FOR_HUMAN]
+        seen_human = {(x["repo"], x["ticket_number"]) for x in ready_for_human}
+        for esc in escalated:
+            key = (esc["repo"], esc["ticket_number"])
+            if key not in seen_human:
+                ready_for_human.append(
                     {
-                        "repo": project.repo,
-                        "number": ticket.number,
-                        "title": ticket.title,
-                        "labels": ticket.labels,
-                        "assignee": ticket.assignee,
-                        "claimed": db.is_claimed(project.repo, ticket.number),
-                        "open_blockers": ticket.open_blockers,
-                        "lifecycle": lc,
-                        "issue_url": f"https://github.com/{project.repo}/issues/{ticket.number}",
+                        "repo": esc["repo"],
+                        "ticket_number": esc["ticket_number"],
+                        "pr_number": None,
+                        "stage": PrStage.READY_FOR_HUMAN.value,
+                        "rework_count": "-",
+                        "implement_provider": "-",
+                        "issue_url": _issue_url(esc["repo"], esc["ticket_number"]),
+                        "pr_url": None,
+                        "title": esc["title"],
                     }
                 )
 
         return {
-            "frontier_items": frontier_items,
-            "lifecycles": [
-                {
-                    "repo": lc.repo,
-                    "ticket_number": lc.ticket_number,
-                    "pr_number": lc.pr_number,
-                    "stage": lc.stage.value,
-                    "rework_count": lc.rework_count,
-                    "implement_provider": lc.implement_provider,
-                    "issue_url": f"https://github.com/{lc.repo}/issues/{lc.ticket_number}",
-                    "pr_url": f"https://github.com/{lc.repo}/pull/{lc.pr_number}",
-                }
-                for lc in lifecycles
-            ],
+            "eligible": eligible,
+            "blocked": blocked,
+            "active_tickets": active,
+            "in_progress_prs": in_progress_prs,
+            "review_ready_prs": review_ready,
+            "ready_for_human": ready_for_human,
         }
 
     def _nodes_context() -> dict:
-        nodes: list[dict] = []
-        for nc in sorted(config.worker_nodes, key=lambda n: n.priority):
-            runner = runners.get(nc.name)
-            telemetry = runner.get_telemetry() if runner else None
-            nodes.append(
-                {
-                    "name": nc.name,
-                    "transport": nc.transport,
-                    "address": nc.address or nc.tailscale_address or "local",
-                    "priority": nc.priority,
-                    "max_concurrent": nc.max_concurrent,
-                    "active_runs": db.count_active_runs_on_node(nc.name),
-                    "telemetry": telemetry,
-                }
-            )
+        telemetry_map = telemetry_cache.get_all()
+        nodes = [
+            {
+                "name": nc.name,
+                "transport": nc.transport,
+                "address": nc.address or nc.tailscale_address or "local",
+                "priority": nc.priority,
+                "max_concurrent": nc.max_concurrent,
+                "active_runs": db.count_active_runs_on_node(nc.name),
+                "telemetry": telemetry_map.get(nc.name),
+            }
+            for nc in sorted(config.worker_nodes, key=lambda n: n.priority)
+        ]
         return {"nodes": nodes}
 
     def _providers_context() -> dict:
@@ -89,7 +150,6 @@ def create_dashboard_app(
         now = datetime.now(timezone.utc)
         providers: list[dict] = []
         for pc in config.providers:
-            active_slots = db.count_active_runs_for_provider(pc.name)
             cd = cooldowns.get(pc.name)
             remaining = ""
             reason = ""
@@ -103,7 +163,7 @@ def create_dashboard_app(
                     "name": pc.name,
                     "enabled": pc.enabled,
                     "model": pc.model or "default",
-                    "active_slots": active_slots,
+                    "active_slots": db.count_active_runs_for_provider(pc.name),
                     "max_concurrent": pc.max_concurrent,
                     "cooling": cd is not None,
                     "cooldown_remaining": remaining,
@@ -113,8 +173,21 @@ def create_dashboard_app(
         return {"providers": providers}
 
     def _runs_context() -> dict:
-        runs = [_format_run(r) for r in db.list_recent_runs()]
-        return {"runs": runs}
+        return {"runs": [_format_run(r) for r in db.list_recent_runs()]}
+
+    def _render_log(request: Request, run_id: str, template_name: str, *, stop_if_done: bool = False) -> HTMLResponse:
+        run = db.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="Run not found")
+        formatted = _format_run(run)
+        # HTMX stops polling when server responds with HTTP 286
+        status_code = 286 if (stop_if_done and not formatted["is_active"]) else 200
+        return templates.TemplateResponse(
+            request,
+            template_name,
+            {"request": request, "run": formatted, "log_text": _read_run_log(config.log_dir, run_id)},
+            status_code=status_code,
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
@@ -145,27 +218,34 @@ def create_dashboard_app(
 
     @app.get("/runs/{run_id}/log", response_class=HTMLResponse)
     def run_log_page(request: Request, run_id: str) -> HTMLResponse:
-        run = db.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Run not found")
-        return templates.TemplateResponse(
-            request,
-            "run_log.html",
-            {"request": request, "run": _format_run(run), "log_text": _read_run_log(config.log_dir, run_id)},
-        )
+        return _render_log(request, run_id, "run_log.html")
 
     @app.get("/partials/runs/{run_id}/log", response_class=HTMLResponse)
     def partial_run_log(request: Request, run_id: str) -> HTMLResponse:
-        run = db.get_run(run_id)
-        if run is None:
-            raise HTTPException(status_code=404, detail="Run not found")
-        return templates.TemplateResponse(
-            request,
-            "_log_body.html",
-            {"request": request, "run": _format_run(run), "log_text": _read_run_log(config.log_dir, run_id)},
-        )
+        return _render_log(request, run_id, "_log_body.html", stop_if_done=True)
 
     return app
+
+
+def _issue_url(repo: str, number: int) -> str:
+    return f"https://github.com/{repo}/issues/{number}"
+
+
+def _pr_url(repo: str, pr_number: int) -> str:
+    return f"https://github.com/{repo}/pull/{pr_number}"
+
+
+def _format_lifecycle(lc) -> dict:
+    return {
+        "repo": lc.repo,
+        "ticket_number": lc.ticket_number,
+        "pr_number": lc.pr_number,
+        "stage": lc.stage.value,
+        "rework_count": lc.rework_count,
+        "implement_provider": lc.implement_provider,
+        "issue_url": _issue_url(lc.repo, lc.ticket_number),
+        "pr_url": _pr_url(lc.repo, lc.pr_number),
+    }
 
 
 def _format_run(run: Run) -> dict:
@@ -188,8 +268,8 @@ def _format_run(run: Run) -> dict:
         "pr_number": run.pr_number,
         "duration": duration,
         "error": run.error or "",
-        "issue_url": f"https://github.com/{run.repo}/issues/{run.ticket_number}",
-        "pr_url": f"https://github.com/{run.repo}/pull/{run.pr_number}" if run.pr_number else None,
+        "issue_url": _issue_url(run.repo, run.ticket_number),
+        "pr_url": _pr_url(run.repo, run.pr_number) if run.pr_number else None,
     }
 
 

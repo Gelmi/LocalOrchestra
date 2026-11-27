@@ -1,24 +1,15 @@
-<h2>Frontier &amp; PR Lifecycles</h2>
-{% if lifecycles %}
+<h2>Frontier &amp; Queue</h2>
+
+{% if review_ready_prs %}
+<h3>Review-Ready PRs</h3>
 <table>
-  <thead>
-    <tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th><th>Implementer</th></tr>
-  </thead>
+  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Implementer</th></tr></thead>
   <tbody>
-  {% for lc in lifecycles %}
+  {% for lc in review_ready_prs %}
     <tr>
       <td><a href="{{ lc.issue_url }}" target="_blank">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
       <td><a href="{{ lc.pr_url }}" target="_blank">PR #{{ lc.pr_number }}</a></td>
-      <td>
-        {% if lc.stage == "completed" %}
-          <span class="badge ok">{{ lc.stage }}</span>
-        {% elif lc.stage == "ready_for_human" %}
-          <span class="badge err">{{ lc.stage }}</span>
-        {% else %}
-          <span class="badge info">{{ lc.stage }}</span>
-        {% endif %}
-      </td>
-      <td>{{ lc.rework_count }}</td>
+      <td><span class="badge ok">review-ready</span></td>
       <td>{{ lc.implement_provider }}</td>
     </tr>
   {% endfor %}
@@ -26,24 +17,78 @@
 </table>
 {% endif %}
 
-{% if frontier_items %}
-<table style="margin-top: 0.75rem;">
-  <thead>
-    <tr><th>Cached Ticket</th><th>Title</th><th>Claimed</th><th>Blockers</th></tr>
-  </thead>
+{% if ready_for_human %}
+<h3>Ready for Human</h3>
+<table>
+  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th></tr></thead>
   <tbody>
-  {% for item in frontier_items %}
+  {% for item in ready_for_human %}
     <tr>
-      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
-      <td>{{ item.title }}</td>
-      <td>{{ "yes" if item.claimed else "no" }}</td>
-      <td>{{ item.open_blockers }}</td>
+      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.ticket_number }}</a></td>
+      <td>{% if item.pr_url %}<a href="{{ item.pr_url }}" target="_blank">PR #{{ item.pr_number }}</a>{% else %}-{% endif %}</td>
+      <td><span class="badge err">ready-for-human</span></td>
+      <td>{{ item.rework_count }}</td>
     </tr>
   {% endfor %}
   </tbody>
 </table>
 {% endif %}
 
-{% if not lifecycles and not frontier_items %}
+{% if active_tickets or in_progress_prs %}
+<h3>Active</h3>
+<table>
+  <thead><tr><th>Ticket</th><th>Details</th><th>State</th></tr></thead>
+  <tbody>
+  {% for item in active_tickets %}
+    <tr>
+      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
+      <td>{{ item.title }}</td>
+      <td><span class="badge info">active</span></td>
+    </tr>
+  {% endfor %}
+  {% for lc in in_progress_prs %}
+    <tr>
+      <td><a href="{{ lc.issue_url }}" target="_blank">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
+      <td><a href="{{ lc.pr_url }}" target="_blank">PR #{{ lc.pr_number }}</a> (rework {{ lc.rework_count }})</td>
+      <td><span class="badge info">{{ lc.stage }}</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if eligible %}
+<h3>Eligible (Frontier)</h3>
+<table>
+  <thead><tr><th>Ticket</th><th>Title</th><th>State</th></tr></thead>
+  <tbody>
+  {% for item in eligible %}
+    <tr>
+      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
+      <td>{{ item.title }}</td>
+      <td><span class="badge ok">eligible</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if blocked %}
+<h3>Blocked</h3>
+<table>
+  <thead><tr><th>Ticket</th><th>Title</th><th>Open Blockers</th></tr></thead>
+  <tbody>
+  {% for item in blocked %}
+    <tr>
+      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
+      <td>{{ item.title }}</td>
+      <td><span class="badge warn">{{ item.open_blockers }}</span></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if not review_ready_prs and not ready_for_human and not active_tickets and not in_progress_prs and not eligible and not blocked %}
 <p class="muted">No active tickets or PR lifecycles cached yet.</p>
 {% endif %}

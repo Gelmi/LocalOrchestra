@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
@@ -475,6 +476,7 @@ class Orchestrator:
     def _escalate_stalled_ticket(
         self, project: ProjectConfig, ticket: Ticket, reason: str
     ) -> None:
+        self.db.record_escalated_ticket(project.repo, ticket.number, ticket.title, reason)
         self.tracker.swap_label(
             project.repo,
             ticket.number,
@@ -549,6 +551,18 @@ class Orchestrator:
             ctx.task.value, ctx.run_id[:8], ctx.ticket.repo, ctx.ticket.number,
             ctx.target.worker_node_config.name, ctx.target.provider.name,
         )
+        self._append_run_log_event(
+            ctx.run_id,
+            {
+                "event": "run_started",
+                "run_id": ctx.run_id,
+                "repo": ctx.ticket.repo,
+                "ticket": ctx.ticket.number,
+                "task": ctx.task.value,
+                "provider": ctx.target.provider.name,
+                "worker_node": ctx.target.worker_node_config.name,
+            },
+        )
 
         result = ctx.target.runner.execute(
             run_id=ctx.run_id,
@@ -600,22 +614,30 @@ class Orchestrator:
 
         return result, self.db.get_run(ctx.run_id)
 
-    def _write_run_log(self, run_id: str, result: RunnerResult) -> None:
+    def _append_run_log_event(self, run_id: str, payload: dict) -> None:
         if not self.config.log_dir:
             return
         try:
             log_path = Path(self.config.log_dir) / f"{run_id}.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            parts = [f"returncode={result.returncode}"]
-            if result.error:
-                parts.append(f"error={result.error}")
-            if result.stdout:
-                parts.append(f"--- STDOUT ---\n{result.stdout}")
-            if result.stderr:
-                parts.append(f"--- STDERR ---\n{result.stderr}")
-            log_path.write_text("\n".join(parts) + "\n", encoding="utf-8")
+            line = json.dumps({"ts": datetime.now(timezone.utc).isoformat(), **payload})
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
         except OSError as exc:
             logger.warning("Could not write Run log for %s: %s", run_id[:8], exc)
+
+    def _write_run_log(self, run_id: str, result: RunnerResult) -> None:
+        self._append_run_log_event(
+            run_id,
+            {
+                "event": "run_finished",
+                "returncode": result.returncode,
+                "success": result.success,
+                "error": result.error or None,
+                "stdout": result.stdout or None,
+                "stderr": result.stderr or None,
+            },
+        )
 
     def _complete_run(
         self, run_id: str, branch: str, pr_number: int, summary_artifact: dict

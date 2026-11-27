@@ -1,20 +1,9 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>Run {{ run.short_id }} Log — LocalOrchestra</title>
-  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 1.5rem; }
-    a { color: #38bdf8; text-decoration: none; }
-    pre { background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 1rem; overflow-x: auto; font-size: 0.85rem; line-height: 1.45; }
-  </style>
-</head>
-<body>
+{% extends "_base.html" %}
+{% block title %}Run {{ run.short_id }} Log — LocalOrchestra{% endblock %}
+{% block body %}
   <p><a href="/">&larr; Back to Dashboard</a></p>
   <h1>Run {{ run.short_id }} ({{ run.repo }}#{{ run.ticket_number }} &mdash; {{ run.task }} via {{ run.provider }})</h1>
   <div id="log-container" hx-get="/partials/runs/{{ run.id }}/log" hx-trigger="{{ 'every 2s' if run.is_active else 'none' }}" hx-swap="innerHTML">
     {% include "_log_body.html" %}
   </div>
-</body>
-</html>
+{% endblock %}

@@ -1,29 +1,5 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <title>LocalOrchestra Dashboard</title>
-  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 1.5rem; }
-    h1 { margin: 0 0 1rem; font-size: 1.5rem; color: #f8fafc; }
-    h2 { margin: 0 0 0.75rem; font-size: 1.1rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 1rem; margin-bottom: 1rem; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1rem; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { text-align: left; padding: 0.45rem 0.5rem; border-bottom: 1px solid #334155; }
-    th { color: #94a3b8; font-weight: 600; }
-    a { color: #38bdf8; text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .badge { display: inline-block; padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 0.78rem; font-weight: 600; }
-    .ok { background: #064e3b; color: #6ee7b7; }
-    .warn { background: #78350f; color: #fcd34d; }
-    .err { background: #7f1d1d; color: #fca5a5; }
-    .info { background: #1e3a8a; color: #93c5fd; }
-    .muted { color: #64748b; }
-  </style>
-</head>
-<body>
+{% extends "_base.html" %}
+{% block body %}
   <h1>LocalOrchestra — Live Observability</h1>
   <div class="grid">
     <section class="card" id="nodes-panel" hx-get="/partials/nodes" hx-trigger="every 5s" hx-swap="innerHTML">
@@ -39,5 +15,4 @@
   <section class="card" id="runs-panel" hx-get="/partials/runs" hx-trigger="every 5s" hx-swap="innerHTML">
     {% include "_runs.html" %}
   </section>
-</body>
-</html>
+{% endblock %}
