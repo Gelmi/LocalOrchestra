@@ -9,9 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import threading
 from abc import ABC, abstractmethod
 
-from localorchestra.models import CiCheckResult, CiStatus, Ticket, TicketState
+from localorchestra.models import CiCheckResult, CiStatus, PollResult, Ticket, TicketState
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +28,12 @@ class TicketTracker(ABC):
     @abstractmethod
     def list_ready_tickets(self, repo: str) -> list[Ticket]:
         """Return all open `ready-for-agent` tickets in *repo*."""
+
+    def list_ready_tickets_conditional(
+        self, repo: str, etag: str | None = None
+    ) -> PollResult:
+        """Conditional poll with ETag support; subclasses may override for 304 caching."""
+        return PollResult(not_modified=False, etag=None, tickets=self.list_ready_tickets(repo))
 
     @abstractmethod
     def get_ticket(self, repo: str, number: int) -> Ticket | None:
@@ -113,6 +120,50 @@ class GitHubTracker(TicketTracker):
             for item in items
         ]
 
+    def list_ready_tickets_conditional(
+        self, repo: str, etag: str | None = None
+    ) -> PollResult:
+        """Poll GitHub REST issues endpoint with If-None-Match ETag caching."""
+        endpoint = f"repos/{repo}/issues?state=open&labels={TicketState.READY_FOR_AGENT.value}&per_page=100"
+        cmd = ["gh", "api", "-i", endpoint]
+        if etag:
+            cmd.extend(["-H", f"If-None-Match: {etag}"])
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        raw_out = result.stdout or ""
+        header_block, _, body_block = raw_out.partition("\r\n\r\n")
+        if not body_block and "\n\n" in raw_out:
+            header_block, _, body_block = raw_out.partition("\n\n")
+
+        status_line = header_block.splitlines()[0] if header_block else ""
+        if " 304" in status_line:
+            return PollResult(not_modified=True, etag=etag, tickets=[])
+
+        if result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode, cmd, output=result.stdout, stderr=result.stderr
+            )
+
+        new_etag: str | None = None
+        for line in header_block.splitlines():
+            if line.lower().startswith("etag:"):
+                new_etag = line.split(":", 1)[1].strip()
+                break
+
+        items = json.loads(body_block) if body_block.strip() else []
+        tickets = [
+            Ticket(
+                repo=repo,
+                number=item["number"],
+                title=item["title"],
+                body=item.get("body") or "",
+                labels=[lbl["name"] for lbl in item.get("labels", [])],
+                assignee=(item["assignees"][0]["login"] if item.get("assignees") else None),
+            )
+            for item in items
+            if "pull_request" not in item
+        ]
+        return PollResult(not_modified=False, etag=new_etag, tickets=tickets)
+
     def get_ticket(self, repo: str, number: int) -> Ticket | None:
         raw = self._gh(
             "issue",
@@ -191,7 +242,6 @@ class GitHubTracker(TicketTracker):
             "--json", "name,state,bucket",
         ]
         result = subprocess.run(cmd, capture_output=True, text=True)
-        # gh pr checks returns exit code 8 when checks are pending
         if result.returncode not in (0, 8):
             if "no checks reported" in (result.stderr or "").lower():
                 return CiCheckResult(status=CiStatus.NONE)
@@ -226,9 +276,10 @@ class GitHubTracker(TicketTracker):
 
 
 class FakeTracker(TicketTracker):
-    """Deterministic in-memory tracker for tests at the TicketTracker seam."""
+    """Thread-safe deterministic in-memory tracker for tests at the TicketTracker seam."""
 
     def __init__(self, assignee: str = "localorchestra-bot") -> None:
+        self._lock = threading.RLock()
         self._assignee = assignee
         self.tickets: dict[tuple[str, int], Ticket] = {}
         self.blockers: dict[tuple[str, int], int] = {}
@@ -237,6 +288,9 @@ class FakeTracker(TicketTracker):
         self.ci_results: dict[tuple[str, int], CiCheckResult] = {}
         self.prs: list[dict] = []
         self.ready_prs: set[int] = set()
+        self.repo_etags: dict[str, str] = {}
+        self.poll_calls: list[tuple[str, str | None]] = []
+        self.parsed_calls: int = 0
         self._next_pr = 100
 
     @property
@@ -244,44 +298,77 @@ class FakeTracker(TicketTracker):
         return self._assignee
 
     def add_ticket(self, ticket: Ticket, open_blockers: int = 0) -> None:
-        self.tickets[(ticket.repo, ticket.number)] = ticket
-        self.blockers[(ticket.repo, ticket.number)] = open_blockers
+        with self._lock:
+            self.tickets[(ticket.repo, ticket.number)] = ticket
+            self.blockers[(ticket.repo, ticket.number)] = open_blockers
+            self.repo_etags[ticket.repo] = f'"{len(self.tickets)}-{ticket.number}"'
+
+    def close_ticket(self, repo: str, number: int, unblocking: list[int] | None = None) -> None:
+        with self._lock:
+            self.tickets.pop((repo, number), None)
+            for target_num in unblocking or ():
+                if (repo, target_num) in self.blockers:
+                    self.blockers[(repo, target_num)] = max(0, self.blockers[(repo, target_num)] - 1)
+            self.repo_etags[repo] = f'"closed-{number}-{len(self.tickets)}"'
 
     def list_ready_tickets(self, repo: str) -> list[Ticket]:
-        return [
-            t
-            for (r, _), t in self.tickets.items()
-            if r == repo and TicketState.READY_FOR_AGENT.value in t.labels
-        ]
+        with self._lock:
+            self.parsed_calls += 1
+            return [
+                t.model_copy(deep=True)
+                for (r, _), t in self.tickets.items()
+                if r == repo and TicketState.READY_FOR_AGENT.value in t.labels
+            ]
+
+    def list_ready_tickets_conditional(
+        self, repo: str, etag: str | None = None
+    ) -> PollResult:
+        with self._lock:
+            self.poll_calls.append((repo, etag))
+            current_etag = self.repo_etags.get(repo, f'"empty-{repo}"')
+            if etag is not None and etag == current_etag:
+                return PollResult(not_modified=True, etag=current_etag, tickets=[])
+            tickets = self.list_ready_tickets(repo)
+            return PollResult(not_modified=False, etag=current_etag, tickets=tickets)
 
     def get_ticket(self, repo: str, number: int) -> Ticket | None:
-        return self.tickets.get((repo, number))
+        with self._lock:
+            t = self.tickets.get((repo, number))
+            return t.model_copy(deep=True) if t else None
 
     def get_open_blocker_count(self, repo: str, number: int) -> int:
-        return self.blockers.get((repo, number), 0)
+        with self._lock:
+            return self.blockers.get((repo, number), 0)
 
     def set_assignee(self, repo: str, number: int, assignee: str) -> None:
-        t = self.tickets.get((repo, number))
-        if t:
-            t.assignee = assignee
+        with self._lock:
+            t = self.tickets.get((repo, number))
+            if t:
+                t.assignee = assignee
+                self.repo_etags[repo] = f'"assigned-{number}-{assignee}"'
 
     def remove_assignee(self, repo: str, number: int, assignee: str) -> None:
-        t = self.tickets.get((repo, number))
-        if t and t.assignee == assignee:
-            t.assignee = None
+        with self._lock:
+            t = self.tickets.get((repo, number))
+            if t and t.assignee == assignee:
+                t.assignee = None
+                self.repo_etags[repo] = f'"unassigned-{number}"'
 
     def add_comment(self, repo: str, number: int, body: str) -> None:
-        self.comments.append((repo, number, body))
+        with self._lock:
+            self.comments.append((repo, number, body))
 
     def swap_label(
         self, repo: str, number: int, remove: TicketState, add: TicketState
     ) -> None:
-        t = self.tickets.get((repo, number))
-        if t:
-            if remove.value in t.labels:
-                t.labels.remove(remove.value)
-            if add.value not in t.labels:
-                t.labels.append(add.value)
+        with self._lock:
+            t = self.tickets.get((repo, number))
+            if t:
+                if remove.value in t.labels:
+                    t.labels.remove(remove.value)
+                if add.value not in t.labels:
+                    t.labels.append(add.value)
+                self.repo_etags[repo] = f'"label-{number}-{add.value}"'
 
     def create_draft_pr(
         self,
@@ -292,33 +379,38 @@ class FakeTracker(TicketTracker):
         body: str,
         closes_issue: int | None = None,
     ) -> int:
-        pr_num = self._next_pr
-        self._next_pr += 1
-        self.prs.append(
-            {
-                "repo": repo,
-                "number": pr_num,
-                "head": head,
-                "title": title,
-                "body": body,
-                "closes_issue": closes_issue,
-                "draft": True,
-                "merged": False,
-            }
-        )
-        return pr_num
+        with self._lock:
+            pr_num = self._next_pr
+            self._next_pr += 1
+            self.prs.append(
+                {
+                    "repo": repo,
+                    "number": pr_num,
+                    "head": head,
+                    "title": title,
+                    "body": body,
+                    "closes_issue": closes_issue,
+                    "draft": True,
+                    "merged": False,
+                }
+            )
+            return pr_num
 
     def set_ci_result(self, repo: str, pr_number: int, result: CiCheckResult) -> None:
-        self.ci_results[(repo, pr_number)] = result
+        with self._lock:
+            self.ci_results[(repo, pr_number)] = result
 
     def get_pr_ci_status(self, repo: str, pr_number: int) -> CiCheckResult:
-        return self.ci_results.get((repo, pr_number), CiCheckResult(status=CiStatus.NONE))
+        with self._lock:
+            return self.ci_results.get((repo, pr_number), CiCheckResult(status=CiStatus.NONE))
 
     def add_pr_comment(self, repo: str, pr_number: int, body: str) -> None:
-        self.pr_comments.append((repo, pr_number, body))
+        with self._lock:
+            self.pr_comments.append((repo, pr_number, body))
 
     def mark_pr_ready(self, repo: str, pr_number: int) -> None:
-        self.ready_prs.add(pr_number)
-        for pr in self.prs:
-            if pr["number"] == pr_number:
-                pr["draft"] = False
+        with self._lock:
+            self.ready_prs.add(pr_number)
+            for pr in self.prs:
+                if pr["number"] == pr_number:
+                    pr["draft"] = False

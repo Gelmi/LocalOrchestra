@@ -1,13 +1,14 @@
-"""SQLite persistence for Runs and ticket claims."""
+"""SQLite persistence for Runs, ticket claims, Provider cooldowns, PR lifecycles, and ETags."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from localorchestra.models import PrLifecycle, PrStage, Run, RunStatus, TaskType
+from localorchestra.models import PrLifecycle, PrStage, Run, RunStatus, TaskType, Ticket
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -59,72 +60,85 @@ CREATE TABLE IF NOT EXISTS pr_lifecycles (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     PRIMARY KEY (repo, ticket_number)
 );
+
+CREATE TABLE IF NOT EXISTS repo_etags (
+    repo TEXT PRIMARY KEY,
+    etag TEXT NOT NULL,
+    tickets_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
 """
 
 
 class Database:
-    """Thin SQLite wrapper for Run lifecycle and ticket claims."""
+    """Thread-safe SQLite wrapper for Run lifecycle, claims, cooldowns, and ETag cache."""
 
     def __init__(self, path: str | Path = ":memory:") -> None:
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def try_claim(self, repo: str, ticket_number: int, run_id: str) -> bool:
         """Atomically claim a ticket for a Run. Returns False if already claimed."""
-        try:
-            self._conn.execute(
-                "INSERT INTO claims (repo, ticket_number, run_id) VALUES (?, ?, ?)",
-                (repo, ticket_number, run_id),
-            )
-            self._conn.commit()
-            return True
-        except sqlite3.IntegrityError:
-            return False
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT INTO claims (repo, ticket_number, run_id) VALUES (?, ?, ?)",
+                    (repo, ticket_number, run_id),
+                )
+                self._conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                return False
 
     def release_claim(self, repo: str, ticket_number: int) -> None:
-        self._conn.execute(
-            "DELETE FROM claims WHERE repo = ? AND ticket_number = ?",
-            (repo, ticket_number),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM claims WHERE repo = ? AND ticket_number = ?",
+                (repo, ticket_number),
+            )
+            self._conn.commit()
 
     def is_claimed(self, repo: str, ticket_number: int) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM claims WHERE repo = ? AND ticket_number = ?",
-            (repo, ticket_number),
-        ).fetchone()
-        return row is not None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM claims WHERE repo = ? AND ticket_number = ?",
+                (repo, ticket_number),
+            ).fetchone()
+            return row is not None
 
     def insert_run(self, run: Run) -> None:
-        self._conn.execute(
-            """INSERT INTO runs
-               (id, repo, ticket_number, task, provider, worker_node,
-                status, branch, pr_number, attempt, container_id,
-                started_at, finished_at, error, summary_artifact)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                run.id,
-                run.repo,
-                run.ticket_number,
-                run.task.value,
-                run.provider,
-                run.worker_node,
-                run.status.value,
-                run.branch,
-                run.pr_number,
-                run.attempt,
-                run.container_id,
-                _dt_str(run.started_at),
-                _dt_str(run.finished_at),
-                run.error,
-                json.dumps(run.summary_artifact) if run.summary_artifact else None,
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO runs
+                   (id, repo, ticket_number, task, provider, worker_node,
+                    status, branch, pr_number, attempt, container_id,
+                    started_at, finished_at, error, summary_artifact)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run.id,
+                    run.repo,
+                    run.ticket_number,
+                    run.task.value,
+                    run.provider,
+                    run.worker_node,
+                    run.status.value,
+                    run.branch,
+                    run.pr_number,
+                    run.attempt,
+                    run.container_id,
+                    _dt_str(run.started_at),
+                    _dt_str(run.finished_at),
+                    run.error,
+                    json.dumps(run.summary_artifact) if run.summary_artifact else None,
+                ),
+            )
+            self._conn.commit()
 
     def update_run_status(
         self,
@@ -137,47 +151,56 @@ class Database:
         error: str | None = None,
         summary_artifact: dict | None = None,
     ) -> None:
-        now = _now_str()
-        sets: list[str] = ["status = ?"]
-        vals: list[object] = [status.value]
+        with self._lock:
+            now = _now_str()
+            sets: list[str] = ["status = ?"]
+            vals: list[object] = [status.value]
 
-        if status == RunStatus.RUNNING:
-            sets.append("started_at = ?")
-            vals.append(now)
-        if status in (RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.ABORTED):
-            sets.append("finished_at = ?")
-            vals.append(now)
-        if container_id is not None:
-            sets.append("container_id = ?")
-            vals.append(container_id)
-        if branch is not None:
-            sets.append("branch = ?")
-            vals.append(branch)
-        if pr_number is not None:
-            sets.append("pr_number = ?")
-            vals.append(pr_number)
-        if error is not None:
-            sets.append("error = ?")
-            vals.append(error)
-        if summary_artifact is not None:
-            sets.append("summary_artifact = ?")
-            vals.append(json.dumps(summary_artifact))
+            if status == RunStatus.RUNNING:
+                sets.append("started_at = ?")
+                vals.append(now)
+            if status in (RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.ABORTED):
+                sets.append("finished_at = ?")
+                vals.append(now)
+            if container_id is not None:
+                sets.append("container_id = ?")
+                vals.append(container_id)
+            if branch is not None:
+                sets.append("branch = ?")
+                vals.append(branch)
+            if pr_number is not None:
+                sets.append("pr_number = ?")
+                vals.append(pr_number)
+            if error is not None:
+                sets.append("error = ?")
+                vals.append(error)
+            if summary_artifact is not None:
+                sets.append("summary_artifact = ?")
+                vals.append(json.dumps(summary_artifact))
 
-        vals.append(run_id)
-        self._conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", vals)
-        self._conn.commit()
+            vals.append(run_id)
+            self._conn.execute(f"UPDATE runs SET {', '.join(sets)} WHERE id = ?", vals)
+            self._conn.commit()
 
     def get_run(self, run_id: str) -> Run | None:
-        row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
-        return _row_to_run(row) if row else None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            return _row_to_run(row) if row else None
 
     def has_active_run(self, repo: str, ticket_number: int) -> bool:
-        """Return True if the ticket has a queued or running Run."""
-        row = self._conn.execute(
-            "SELECT 1 FROM runs WHERE repo = ? AND ticket_number = ? AND status IN ('queued', 'running')",
-            (repo, ticket_number),
-        ).fetchone()
-        return row is not None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM runs WHERE repo = ? AND ticket_number = ? AND status IN ('queued', 'running')",
+                (repo, ticket_number),
+            ).fetchone()
+            return row is not None
+
+    def count_all_active_runs(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM runs WHERE status IN ('queued', 'running')"
+            ).fetchone()
+            return int(row[0])
 
     def count_active_runs_on_node(self, worker_node: str) -> int:
         return self._count_active_runs("worker_node", worker_node)
@@ -186,38 +209,42 @@ class Database:
         return self._count_active_runs("provider", provider)
 
     def _count_active_runs(self, column: str, value: str) -> int:
-        row = self._conn.execute(
-            f"SELECT COUNT(*) FROM runs WHERE {column} = ? AND status IN ('queued', 'running')",
-            (value,),
-        ).fetchone()
-        return int(row[0])
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT COUNT(*) FROM runs WHERE {column} = ? AND status IN ('queued', 'running')",
+                (value,),
+            ).fetchone()
+            return int(row[0])
 
     # -- Provider cooldowns (Circuit Breaker) ---------------------------------
 
     def set_cooldown(self, provider: str, until: datetime, reason: str = "") -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO provider_cooldowns (provider, until, reason) VALUES (?, ?, ?)",
-            (provider, _dt_str(until), reason),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO provider_cooldowns (provider, until, reason) VALUES (?, ?, ?)",
+                (provider, _dt_str(until), reason),
+            )
+            self._conn.commit()
 
     def get_cooldown(self, provider: str) -> datetime | None:
-        row = self._conn.execute(
-            "SELECT until FROM provider_cooldowns WHERE provider = ?", (provider,)
-        ).fetchone()
-        if row is None:
-            return None
-        until = datetime.fromisoformat(row["until"])
-        if until <= datetime.now(timezone.utc):
-            self.clear_cooldown(provider)
-            return None
-        return until
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT until FROM provider_cooldowns WHERE provider = ?", (provider,)
+            ).fetchone()
+            if row is None:
+                return None
+            until = datetime.fromisoformat(row["until"])
+            if until <= datetime.now(timezone.utc):
+                self.clear_cooldown(provider)
+                return None
+            return until
 
     def clear_cooldown(self, provider: str) -> None:
-        self._conn.execute(
-            "DELETE FROM provider_cooldowns WHERE provider = ?", (provider,)
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM provider_cooldowns WHERE provider = ?", (provider,)
+            )
+            self._conn.commit()
 
     def is_provider_cooling(self, provider: str) -> bool:
         return self.get_cooldown(provider) is not None
@@ -225,39 +252,62 @@ class Database:
     # -- PR lifecycles --------------------------------------------------------
 
     def upsert_pr_lifecycle(self, lifecycle: PrLifecycle) -> None:
-        self._conn.execute(
-            """INSERT OR REPLACE INTO pr_lifecycles
-               (repo, ticket_number, pr_number, branch, implement_provider,
-                tried_providers, stage, rework_count, feedback, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                lifecycle.repo,
-                lifecycle.ticket_number,
-                lifecycle.pr_number,
-                lifecycle.branch,
-                lifecycle.implement_provider,
-                json.dumps(lifecycle.tried_providers),
-                lifecycle.stage.value,
-                lifecycle.rework_count,
-                lifecycle.feedback,
-                _now_str(),
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO pr_lifecycles
+                   (repo, ticket_number, pr_number, branch, implement_provider,
+                    tried_providers, stage, rework_count, feedback, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    lifecycle.repo,
+                    lifecycle.ticket_number,
+                    lifecycle.pr_number,
+                    lifecycle.branch,
+                    lifecycle.implement_provider,
+                    json.dumps(lifecycle.tried_providers),
+                    lifecycle.stage.value,
+                    lifecycle.rework_count,
+                    lifecycle.feedback,
+                    _now_str(),
+                ),
+            )
+            self._conn.commit()
 
     def get_pr_lifecycle(self, repo: str, ticket_number: int) -> PrLifecycle | None:
-        row = self._conn.execute(
-            "SELECT * FROM pr_lifecycles WHERE repo = ? AND ticket_number = ?",
-            (repo, ticket_number),
-        ).fetchone()
-        return _row_to_pr_lifecycle(row) if row else None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM pr_lifecycles WHERE repo = ? AND ticket_number = ?",
+                (repo, ticket_number),
+            ).fetchone()
+            return _row_to_pr_lifecycle(row) if row else None
 
     def get_active_pr_lifecycles(self, repo: str) -> list[PrLifecycle]:
-        rows = self._conn.execute(
-            "SELECT * FROM pr_lifecycles WHERE repo = ? AND stage IN ('awaiting_ci', 'awaiting_review', 'needs_rework') ORDER BY ticket_number",
-            (repo,),
-        ).fetchall()
-        return [_row_to_pr_lifecycle(r) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pr_lifecycles WHERE repo = ? AND stage IN ('awaiting_ci', 'awaiting_review', 'needs_rework') ORDER BY ticket_number",
+                (repo,),
+            ).fetchall()
+            return [_row_to_pr_lifecycle(r) for r in rows]
+
+    # -- Conditional polling ETag cache ---------------------------------------
+
+    def get_repo_poll_cache(self, repo: str) -> tuple[str | None, list[Ticket]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT etag, tickets_json FROM repo_etags WHERE repo = ?", (repo,)
+            ).fetchone()
+            if row is None:
+                return None, []
+            raw_list = json.loads(row["tickets_json"])
+            return row["etag"], [Ticket.model_validate(item) for item in raw_list]
+
+    def set_repo_poll_cache(self, repo: str, etag: str, tickets: list[Ticket]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO repo_etags (repo, etag, tickets_json, updated_at) VALUES (?, ?, ?, ?)",
+                (repo, etag, json.dumps([t.model_dump() for t in tickets]), _now_str()),
+            )
+            self._conn.commit()
 
 
 def _now_str() -> str:

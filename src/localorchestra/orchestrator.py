@@ -1,11 +1,13 @@
-"""Orchestrator: polls Frontier, routes Runs, and drives the PR review/rework lifecycle."""
+"""Orchestrator: polls Frontier, schedules concurrent Runs, and drives PR lifecycles."""
 
 from __future__ import annotations
 
 import logging
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Callable
 
 from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
 from localorchestra.db import Database
@@ -40,6 +42,14 @@ class _ExecutionTarget:
     runner: Runner
 
 
+@dataclass(frozen=True)
+class _PreparedRun:
+    """Reserved Run slot ready to execute concurrently in a thread pool."""
+
+    run_id: str
+    fn: Callable[[], Run | None]
+
+
 class Orchestrator:
     """Core orchestration loop across Frontier dispatch, CI checks, review, and rework."""
 
@@ -58,28 +68,48 @@ class Orchestrator:
         self.runners = runners
 
     def tick(self) -> list[Run]:
-        """Execute one polling cycle: advance active PR lifecycles, then dispatch Frontier."""
-        created_runs: list[Run] = []
+        """Execute one polling cycle, dispatching eligible Runs concurrently up to slot caps."""
+        prepared: list[_PreparedRun] = []
 
+        # Phase 1: Prepare & reserve slots atomically (claims, Run rows as RUNNING)
         for project in self.config.projects:
             for lifecycle in self.db.get_active_pr_lifecycles(project.repo):
-                run = self._advance_pr_lifecycle(project, lifecycle)
-                if run:
-                    created_runs.append(run)
+                job = self._prepare_pr_lifecycle(project, lifecycle)
+                if job is not None:
+                    prepared.append(job)
 
             frontier = compute_frontier(self.tracker, self.db, project.repo)
             logger.info("Frontier for %s: %d ticket(s)", project.repo, len(frontier))
 
             for ticket in frontier:
-                run = self._dispatch_implement(project, ticket)
-                if run:
-                    created_runs.append(run)
+                job = self._prepare_implement(project, ticket)
+                if job is not None:
+                    prepared.append(job)
 
-        return created_runs
+        if not prepared:
+            return []
+
+        if len(prepared) == 1:
+            single = prepared[0].fn()
+            return [single] if single else []
+
+        # Phase 2: Execute prepared Runs concurrently
+        completed: dict[str, Run] = {}
+        max_workers = max(1, min(len(prepared), self.config.max_concurrent_runs))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures: dict[Future[Run | None], str] = {
+                pool.submit(job.fn): job.run_id for job in prepared
+            }
+            for fut in as_completed(futures):
+                run = fut.result()
+                if run is not None:
+                    completed[futures[fut]] = run
+
+        return [completed[job.run_id] for job in prepared if job.run_id in completed]
 
     # -- Initial implement Run ------------------------------------------------
 
-    def _dispatch_implement(self, project: ProjectConfig, ticket: Ticket) -> Run | None:
+    def _prepare_implement(self, project: ProjectConfig, ticket: Ticket) -> _PreparedRun | None:
         target = self._select_target(TaskType.IMPLEMENT, ticket)
         if target is None:
             return None
@@ -96,51 +126,65 @@ class Orchestrator:
             return None
 
         branch_name = f"orch/{ticket.number}-{_slugify(ticket.title)}"
-        prompt = build_implement_prompt(ticket, check_commands=project.check_commands)
-        result, run = self._execute_run(
+        self._reserve_run(
             run_id=run_id,
-            project=project,
             ticket=ticket,
             task=TaskType.IMPLEMENT,
             target=target,
             branch_name=branch_name,
-            prompt=prompt,
-            timeout_seconds=self.config.implement_timeout_seconds,
-            checkout_existing=False,
-            summary_model=RunSummary,
         )
-        if result is None or run is None:
-            return run
 
-        assert isinstance(result.summary, RunSummary)
-        if not target.runner.push_branch(result.repo_dir, result.branch):
-            return self._fail_run(run_id, ticket, f"Failed to push branch {result.branch}", release_claim=True)
-
-        pr_number = self.tracker.create_draft_pr(
-            project.repo,
-            head=result.branch,
-            title=result.summary.title,
-            body=result.summary.body,
-            closes_issue=ticket.number,
-        )
-        self._complete_run(run_id, result.branch, pr_number, result.summary.model_dump())
-        self.db.upsert_pr_lifecycle(
-            PrLifecycle(
-                repo=project.repo,
-                ticket_number=ticket.number,
-                pr_number=pr_number,
-                branch=result.branch,
-                implement_provider=target.provider.name,
-                tried_providers=[target.provider.name],
-                stage=PrStage.AWAITING_CI,
+        def execute_job() -> Run | None:
+            prompt = build_implement_prompt(ticket, check_commands=project.check_commands)
+            result, run = self._execute_reserved_run(
+                run_id=run_id,
+                project=project,
+                ticket=ticket,
+                task=TaskType.IMPLEMENT,
+                target=target,
+                branch_name=branch_name,
+                prompt=prompt,
+                timeout_seconds=self.config.implement_timeout_seconds,
+                checkout_existing=False,
+                summary_model=RunSummary,
+                release_on_failure=True,
             )
-        )
-        logger.info("Run %s succeeded: Draft PR #%d for %s#%d", run_id[:8], pr_number, ticket.repo, ticket.number)
-        return self.db.get_run(run_id)
+            if result is None or run is None:
+                return run
+
+            assert isinstance(result.summary, RunSummary)
+            if not target.runner.push_branch(result.repo_dir, result.branch):
+                return self._fail_run(run_id, ticket, f"Failed to push branch {result.branch}", release_claim=True)
+
+            pr_number = self.tracker.create_draft_pr(
+                project.repo,
+                head=result.branch,
+                title=result.summary.title,
+                body=result.summary.body,
+                closes_issue=ticket.number,
+            )
+            self._complete_run(run_id, result.branch, pr_number, result.summary.model_dump())
+            self.db.upsert_pr_lifecycle(
+                PrLifecycle(
+                    repo=project.repo,
+                    ticket_number=ticket.number,
+                    pr_number=pr_number,
+                    branch=result.branch,
+                    implement_provider=target.provider.name,
+                    tried_providers=[target.provider.name],
+                    stage=PrStage.AWAITING_CI,
+                )
+            )
+            logger.info("Run %s succeeded: Draft PR #%d for %s#%d", run_id[:8], pr_number, ticket.repo, ticket.number)
+            return self.db.get_run(run_id)
+
+        return _PreparedRun(run_id=run_id, fn=execute_job)
 
     # -- Post-Draft-PR lifecycle (CI -> Review -> Rework -> Ready / Human) ----
 
-    def _advance_pr_lifecycle(self, project: ProjectConfig, lifecycle: PrLifecycle) -> Run | None:
+    def _prepare_pr_lifecycle(
+        self, project: ProjectConfig, lifecycle: PrLifecycle
+    ) -> _PreparedRun | None:
         if lifecycle.stage == PrStage.AWAITING_CI:
             ci = self.tracker.get_pr_ci_status(project.repo, lifecycle.pr_number)
             if ci.status == CiStatus.PENDING:
@@ -157,14 +201,14 @@ class Orchestrator:
             return None
 
         if lifecycle.stage == PrStage.AWAITING_REVIEW:
-            return self._run_cold_review(project, ticket, lifecycle)
+            return self._prepare_cold_review(project, ticket, lifecycle)
         if lifecycle.stage == PrStage.NEEDS_REWORK:
-            return self._run_rework(project, ticket, lifecycle)
+            return self._prepare_rework(project, ticket, lifecycle)
         return None
 
-    def _run_cold_review(
+    def _prepare_cold_review(
         self, project: ProjectConfig, ticket: Ticket, lifecycle: PrLifecycle
-    ) -> Run | None:
+    ) -> _PreparedRun | None:
         target = self._select_target(
             TaskType.REVIEW,
             ticket,
@@ -175,53 +219,65 @@ class Orchestrator:
             return None
 
         run_id = str(uuid.uuid4())
-        result, run = self._execute_run(
+        attempt = lifecycle.rework_count + 1
+        self._reserve_run(
             run_id=run_id,
-            project=project,
             ticket=ticket,
             task=TaskType.REVIEW,
             target=target,
             branch_name=lifecycle.branch,
-            prompt=build_review_prompt(ticket),
-            timeout_seconds=self.config.review_timeout_seconds,
-            checkout_existing=True,
-            summary_model=ReviewVerdict,
             pr_number=lifecycle.pr_number,
-            attempt=lifecycle.rework_count + 1,
-            release_on_failure=False,
+            attempt=attempt,
         )
-        if result is None or run is None:
-            return run
 
-        assert isinstance(result.summary, ReviewVerdict)
-        verdict = result.summary
-        review_comment = (
-            "## Automated Code Review\n\n"
-            f"### Standards\n{verdict.standards}\n\n"
-            f"### Spec\n{verdict.spec}\n\n"
-            f"**Verdict:** {'PASS' if verdict.passed else 'FAIL'} — {verdict.summary}"
-        )
-        self.tracker.add_pr_comment(project.repo, lifecycle.pr_number, review_comment)
-        self._complete_run(run_id, lifecycle.branch, lifecycle.pr_number, verdict.model_dump())
-
-        if verdict.passed:
-            self.tracker.mark_pr_ready(project.repo, lifecycle.pr_number)
-            lifecycle.stage = PrStage.COMPLETED
-            self.db.upsert_pr_lifecycle(lifecycle)
-            logger.info("PR #%d passed cold review; marked Ready for Review", lifecycle.pr_number)
-        else:
-            lifecycle.stage = PrStage.NEEDS_REWORK
-            lifecycle.feedback = (
-                f"Standards:\n{verdict.standards}\n\nSpec:\n{verdict.spec}\n\nSummary: {verdict.summary}"
+        def execute_job() -> Run | None:
+            result, run = self._execute_reserved_run(
+                run_id=run_id,
+                project=project,
+                ticket=ticket,
+                task=TaskType.REVIEW,
+                target=target,
+                branch_name=lifecycle.branch,
+                prompt=build_review_prompt(ticket),
+                timeout_seconds=self.config.review_timeout_seconds,
+                checkout_existing=True,
+                summary_model=ReviewVerdict,
+                release_on_failure=False,
             )
-            self.db.upsert_pr_lifecycle(lifecycle)
-            logger.info("PR #%d failed cold review; queued for rework", lifecycle.pr_number)
+            if result is None or run is None:
+                return run
 
-        return self.db.get_run(run_id)
+            assert isinstance(result.summary, ReviewVerdict)
+            verdict = result.summary
+            review_comment = (
+                "## Automated Code Review\n\n"
+                f"### Standards\n{verdict.standards}\n\n"
+                f"### Spec\n{verdict.spec}\n\n"
+                f"**Verdict:** {'PASS' if verdict.passed else 'FAIL'} — {verdict.summary}"
+            )
+            self.tracker.add_pr_comment(project.repo, lifecycle.pr_number, review_comment)
+            self._complete_run(run_id, lifecycle.branch, lifecycle.pr_number, verdict.model_dump())
 
-    def _run_rework(
+            if verdict.passed:
+                self.tracker.mark_pr_ready(project.repo, lifecycle.pr_number)
+                lifecycle.stage = PrStage.COMPLETED
+                self.db.upsert_pr_lifecycle(lifecycle)
+                logger.info("PR #%d passed cold review; marked Ready for Review", lifecycle.pr_number)
+            else:
+                lifecycle.stage = PrStage.NEEDS_REWORK
+                lifecycle.feedback = (
+                    f"Standards:\n{verdict.standards}\n\nSpec:\n{verdict.spec}\n\nSummary: {verdict.summary}"
+                )
+                self.db.upsert_pr_lifecycle(lifecycle)
+                logger.info("PR #%d failed cold review; queued for rework", lifecycle.pr_number)
+
+            return self.db.get_run(run_id)
+
+        return _PreparedRun(run_id=run_id, fn=execute_job)
+
+    def _prepare_rework(
         self, project: ProjectConfig, ticket: Ticket, lifecycle: PrLifecycle
-    ) -> Run | None:
+    ) -> _PreparedRun | None:
         if lifecycle.rework_count >= self.config.max_rework_cycles:
             self._escalate_to_human(project, ticket, lifecycle)
             return None
@@ -236,43 +292,54 @@ class Orchestrator:
 
         attempt = lifecycle.rework_count + 1
         run_id = str(uuid.uuid4())
-        prompt = build_rework_prompt(
-            ticket,
-            feedback=lifecycle.feedback,
-            attempt=attempt,
-            check_commands=project.check_commands,
-        )
-        result, run = self._execute_run(
+        self._reserve_run(
             run_id=run_id,
-            project=project,
             ticket=ticket,
             task=TaskType.REWORK,
             target=target,
             branch_name=lifecycle.branch,
-            prompt=prompt,
-            timeout_seconds=self.config.implement_timeout_seconds,
-            checkout_existing=True,
-            summary_model=RunSummary,
             pr_number=lifecycle.pr_number,
             attempt=attempt,
-            release_on_failure=False,
-            escalate_model=True,
         )
-        if result is None or run is None:
-            if run and run.status == RunStatus.FAILED and not self.db.is_provider_cooling(target.provider.name):
-                self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
-            return run
 
-        assert isinstance(result.summary, RunSummary)
-        if not target.runner.push_branch(result.repo_dir, lifecycle.branch):
-            self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
-            return self._fail_run(
-                run_id, ticket, f"Failed to push rework branch {lifecycle.branch}", release_claim=False
+        def execute_job() -> Run | None:
+            prompt = build_rework_prompt(
+                ticket,
+                feedback=lifecycle.feedback,
+                attempt=attempt,
+                check_commands=project.check_commands,
             )
+            result, run = self._execute_reserved_run(
+                run_id=run_id,
+                project=project,
+                ticket=ticket,
+                task=TaskType.REWORK,
+                target=target,
+                branch_name=lifecycle.branch,
+                prompt=prompt,
+                timeout_seconds=self.config.implement_timeout_seconds,
+                checkout_existing=True,
+                summary_model=RunSummary,
+                release_on_failure=False,
+                escalate_model=True,
+            )
+            if result is None or run is None:
+                if run and run.status == RunStatus.FAILED and not self.db.is_provider_cooling(target.provider.name):
+                    self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
+                return run
 
-        self._complete_run(run_id, lifecycle.branch, lifecycle.pr_number, result.summary.model_dump())
-        self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.AWAITING_CI)
-        return self.db.get_run(run_id)
+            assert isinstance(result.summary, RunSummary)
+            if not target.runner.push_branch(result.repo_dir, lifecycle.branch):
+                self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
+                return self._fail_run(
+                    run_id, ticket, f"Failed to push rework branch {lifecycle.branch}", release_claim=False
+                )
+
+            self._complete_run(run_id, lifecycle.branch, lifecycle.pr_number, result.summary.model_dump())
+            self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.AWAITING_CI)
+            return self.db.get_run(run_id)
+
+        return _PreparedRun(run_id=run_id, fn=execute_job)
 
     def _record_rework_attempt(
         self,
@@ -317,26 +384,19 @@ class Orchestrator:
             project.repo, ticket.number, lifecycle.rework_count,
         )
 
-    # -- Shared Run execution & target selection ------------------------------
+    # -- Shared Run reservation, execution & target selection -----------------
 
-    def _execute_run(
+    def _reserve_run(
         self,
         *,
         run_id: str,
-        project: ProjectConfig,
         ticket: Ticket,
         task: TaskType,
         target: _ExecutionTarget,
         branch_name: str,
-        prompt: str,
-        timeout_seconds: int,
-        checkout_existing: bool,
-        summary_model: type[RunSummary] | type[ReviewVerdict],
         pr_number: int | None = None,
         attempt: int = 1,
-        release_on_failure: bool = True,
-        escalate_model: bool = False,
-    ) -> tuple[RunnerResult | None, Run | None]:
+    ) -> None:
         run = Run(
             id=run_id,
             repo=ticket.repo,
@@ -351,6 +411,22 @@ class Orchestrator:
         self.db.insert_run(run)
         self.db.update_run_status(run_id, RunStatus.RUNNING)
 
+    def _execute_reserved_run(
+        self,
+        *,
+        run_id: str,
+        project: ProjectConfig,
+        ticket: Ticket,
+        task: TaskType,
+        target: _ExecutionTarget,
+        branch_name: str,
+        prompt: str,
+        timeout_seconds: int,
+        checkout_existing: bool,
+        summary_model: type[RunSummary] | type[ReviewVerdict],
+        release_on_failure: bool = True,
+        escalate_model: bool = False,
+    ) -> tuple[RunnerResult | None, Run | None]:
         docker_image = project.docker_image or self.config.universal_docker_image
         session_mount = target.provider.resolve_session_mount(
             target.provider_config, target.worker_node_config
@@ -440,6 +516,10 @@ class Orchestrator:
         exclude_providers: list[str] | None = None,
         allow_override: bool = True,
     ) -> _ExecutionTarget | None:
+        if self.db.count_all_active_runs() >= self.config.max_concurrent_runs:
+            logger.info("Global max_concurrent_runs (%d) reached", self.config.max_concurrent_runs)
+            return None
+
         provider, provider_config = self.select_provider(
             task,
             ticket,
@@ -481,7 +561,6 @@ class Orchestrator:
         ]
         excluded = set(exclude_providers or ())
 
-        # First pass: prefer Providers not in excluded (cross-provider review / rework escalation)
         if excluded:
             for name in ranked_names:
                 if name in excluded:
@@ -490,7 +569,6 @@ class Orchestrator:
                 if adapter is not None:
                     return adapter, pc
 
-        # Second pass: reverse-walk excluded so most-recently-tried is avoided longest
         for name in reversed(exclude_providers or ()):
             if name in ranked_names:
                 adapter, pc = self._check_provider_eligible(name, config_by_name)
