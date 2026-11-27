@@ -11,7 +11,7 @@ from pathlib import Path
 from localorchestra.config import load_config
 from localorchestra.db import Database
 from localorchestra.orchestrator import Orchestrator
-from localorchestra.provider import ClaudeAdapter
+from localorchestra.provider import build_provider_adapters
 from localorchestra.runner import DockerRunner, LocalTransport
 from localorchestra.tracker import GitHubTracker
 
@@ -39,12 +39,7 @@ def run_cli() -> None:
     db = Database(config.db_path)
     tracker = GitHubTracker()
 
-    # Build provider adapters (V1: only Claude)
-    providers = {}
-    for pc in config.providers:
-        if pc.name == "claude":
-            providers["claude"] = ClaudeAdapter()
-        # Other adapters will be added in ticket #3
+    providers = build_provider_adapters(config.providers)
 
     # Build runners (V1: only local)
     runners = {}

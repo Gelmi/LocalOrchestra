@@ -13,6 +13,8 @@ class TaskType(str, enum.Enum):
     """The kind of work a Run performs."""
 
     IMPLEMENT = "implement"
+    REVIEW = "review"
+    REWORK = "rework"
 
 
 class RunStatus(str, enum.Enum):
@@ -56,6 +58,13 @@ class RunSummary(BaseModel):
     body: str
     tests_passed: bool = False
     typecheck_passed: bool = False
+
+
+class SessionMount(BaseModel):
+    """Isolated session directory snapshot mounted into a Runner container."""
+
+    node_dir: str
+    container_dir: str
 
 
 class Run(BaseModel):
