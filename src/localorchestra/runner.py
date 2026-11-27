@@ -12,7 +12,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from localorchestra.config import ProjectConfig, WorkerNodeConfig
-from localorchestra.models import RunSummary, SessionMount
+from localorchestra.models import ReviewVerdict, RunSummary, SessionMount
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +52,7 @@ class RunnerResult:
     success: bool
     branch: str = ""
     commit_sha: str = ""
-    summary: RunSummary | None = None
+    summary: RunSummary | ReviewVerdict | None = None
     error: str = ""
     workdir: str = ""
     repo_dir: str = ""
@@ -70,7 +70,12 @@ class Runner(ABC):
 
     @abstractmethod
     def create_run_clone(
-        self, project: ProjectConfig, run_id: str, branch_name: str
+        self,
+        project: ProjectConfig,
+        run_id: str,
+        branch_name: str,
+        *,
+        checkout_existing: bool = False,
     ) -> tuple[str, str]:
         """Create an isolated `git clone --local` for a Run. Returns (workdir, repo_dir)."""
 
@@ -87,6 +92,8 @@ class Runner(ABC):
         docker_image: str,
         timeout_seconds: int,
         session_mount: SessionMount | None = None,
+        checkout_existing: bool = False,
+        summary_model: type[RunSummary] | type[ReviewVerdict] = RunSummary,
     ) -> RunnerResult:
         """Execute a Run inside a fresh container and return the result."""
 
@@ -135,7 +142,12 @@ class DockerRunner(Runner):
         return mirror_path
 
     def create_run_clone(
-        self, project: ProjectConfig, run_id: str, branch_name: str
+        self,
+        project: ProjectConfig,
+        run_id: str,
+        branch_name: str,
+        *,
+        checkout_existing: bool = False,
     ) -> tuple[str, str]:
         mirror_path = self.prepare_mirror(project)
         workdir_res = self._transport.exec(["mktemp", "-d", "-t", f"orch-{run_id[:8]}-XXXX"])
@@ -151,14 +163,31 @@ class DockerRunner(Runner):
         if clone_res.returncode != 0:
             raise RuntimeError(f"git clone --local failed: {clone_res.stderr}")
 
-        # Point origin back to upstream so push outside container targets remote, not the local mirror
+        # Point origin back to upstream so push/fetch outside container targets remote
         self._transport.exec(
             ["git", "-C", repo_dir, "remote", "set-url", "origin", self._clone_source(project)]
         )
 
-        checkout_res = self._transport.exec(["git", "-C", repo_dir, "checkout", "-b", branch_name])
+        if checkout_existing:
+            checkout_res = self._transport.exec(
+                ["git", "-C", repo_dir, "checkout", "-B", branch_name, f"origin/{branch_name}"]
+            )
+            if checkout_res.returncode != 0:
+                # Fallback: fetch directly from upstream when remote ref wasn't in local clone tracking
+                fetch_res = self._transport.exec(
+                    ["git", "-C", repo_dir, "fetch", "origin", branch_name],
+                    timeout=60,
+                )
+                if fetch_res.returncode != 0:
+                    raise RuntimeError(f"git fetch {branch_name} failed: {fetch_res.stderr}")
+                checkout_res = self._transport.exec(
+                    ["git", "-C", repo_dir, "checkout", "-B", branch_name, "FETCH_HEAD"]
+                )
+        else:
+            checkout_res = self._transport.exec(["git", "-C", repo_dir, "checkout", "-b", branch_name])
+
         if checkout_res.returncode != 0:
-            raise RuntimeError(f"git checkout -b failed: {checkout_res.stderr}")
+            raise RuntimeError(f"git checkout failed: {checkout_res.stderr}")
 
         return workdir, repo_dir
 
@@ -174,9 +203,13 @@ class DockerRunner(Runner):
         docker_image: str,
         timeout_seconds: int,
         session_mount: SessionMount | None = None,
+        checkout_existing: bool = False,
+        summary_model: type[RunSummary] | type[ReviewVerdict] = RunSummary,
     ) -> RunnerResult:
         try:
-            workdir, repo_dir = self.create_run_clone(project, run_id, branch_name)
+            workdir, repo_dir = self.create_run_clone(
+                project, run_id, branch_name, checkout_existing=checkout_existing
+            )
         except Exception as e:
             return RunnerResult(success=False, error=str(e))
 
@@ -255,7 +288,7 @@ class DockerRunner(Runner):
 
         cat_result = self._transport.exec(["cat", summary_file])
         try:
-            summary = RunSummary.model_validate_json(cat_result.stdout)
+            summary = summary_model.model_validate_json(cat_result.stdout)
         except (ValidationError, ValueError) as e:
             return RunnerResult(
                 success=False,
@@ -342,10 +375,12 @@ class FakeRunner(Runner):
         succeed: bool = True,
         push_succeed: bool = True,
         missing_summary: bool = False,
+        review_verdict: ReviewVerdict | None = None,
     ) -> None:
         self._succeed = succeed
         self._push_succeed = push_succeed
         self._missing_summary = missing_summary
+        self._review_verdict = review_verdict
         self.executions: list[dict] = []
         self.pushed_branches: list[tuple[str, str]] = []
         self.cleaned_workdirs: list[str] = []
@@ -354,7 +389,12 @@ class FakeRunner(Runner):
         return f"/tmp/mirror/{project.repo}.git"
 
     def create_run_clone(
-        self, project: ProjectConfig, run_id: str, branch_name: str
+        self,
+        project: ProjectConfig,
+        run_id: str,
+        branch_name: str,
+        *,
+        checkout_existing: bool = False,
     ) -> tuple[str, str]:
         return f"/tmp/work/{run_id}", f"/tmp/work/{run_id}/repo"
 
@@ -370,6 +410,8 @@ class FakeRunner(Runner):
         docker_image: str,
         timeout_seconds: int,
         session_mount: SessionMount | None = None,
+        checkout_existing: bool = False,
+        summary_model: type[RunSummary] | type[ReviewVerdict] = RunSummary,
     ) -> RunnerResult:
         self.executions.append(
             {
@@ -382,6 +424,8 @@ class FakeRunner(Runner):
                 "docker_image": docker_image,
                 "timeout_seconds": timeout_seconds,
                 "session_mount": session_mount,
+                "checkout_existing": checkout_existing,
+                "summary_model": summary_model,
             }
         )
         if not self._succeed:
@@ -400,20 +444,30 @@ class FakeRunner(Runner):
                 repo_dir=f"/tmp/work/{run_id}/repo",
                 returncode=0,
             )
-        return RunnerResult(
-            success=True,
-            branch=branch_name,
-            commit_sha="abc123",
-            workdir=f"/tmp/work/{run_id}",
-            repo_dir=f"/tmp/work/{run_id}/repo",
-            summary=RunSummary(
+        summary: RunSummary | ReviewVerdict
+        if summary_model is ReviewVerdict:
+            summary = self._review_verdict or ReviewVerdict(
+                passed=True,
+                standards="No hard standard violations.",
+                spec="All acceptance criteria satisfied.",
+                summary="PASS",
+            )
+        else:
+            summary = RunSummary(
                 branch=branch_name,
                 commit_sha="abc123",
                 title=f"Implement #{run_id[:8]}",
                 body="## Summary\n\nDone.\n\n## Evidence\n\n- **Before:** failing\n  **After:** passing\n\n## Merge Danger\n\n**Door:** two-way\n\n**Blast Radius:** minimal",
                 tests_passed=True,
                 typecheck_passed=True,
-            ),
+            )
+        return RunnerResult(
+            success=True,
+            branch=branch_name,
+            commit_sha="abc123",
+            workdir=f"/tmp/work/{run_id}",
+            repo_dir=f"/tmp/work/{run_id}/repo",
+            summary=summary,
         )
 
     def push_branch(self, repo_dir: str, branch_name: str) -> bool:

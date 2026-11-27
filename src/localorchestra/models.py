@@ -37,6 +37,25 @@ class TicketState(str, enum.Enum):
     WONTFIX = "wontfix"
 
 
+class CiStatus(str, enum.Enum):
+    """Aggregated status of GitHub CI checks for a PR."""
+
+    NONE = "none"
+    PENDING = "pending"
+    PASSED = "passed"
+    FAILED = "failed"
+
+
+class PrWorkflowState(str, enum.Enum):
+    """Lifecycle state of an open PR workflow managed by the Orchestrator."""
+
+    AWAITING_CI = "awaiting_ci"
+    AWAITING_REVIEW = "awaiting_review"
+    NEEDS_REWORK = "needs_rework"
+    READY_FOR_HUMAN = "ready_for_human"
+    COMPLETED = "completed"
+
+
 class Ticket(BaseModel):
     """A GitHub issue as seen by the Orchestrator."""
 
@@ -50,7 +69,7 @@ class Ticket(BaseModel):
 
 
 class RunSummary(BaseModel):
-    """Structured output produced by the Runner inside the container."""
+    """Structured output produced by an `implement` or `rework` Runner."""
 
     branch: str
     commit_sha: str
@@ -60,11 +79,41 @@ class RunSummary(BaseModel):
     typecheck_passed: bool = False
 
 
+class ReviewVerdict(BaseModel):
+    """Structured two-axis `/code-review` verdict produced by a `review` Runner."""
+
+    passed: bool
+    standards: str
+    spec: str
+    summary: str
+
+
 class SessionMount(BaseModel):
     """Isolated session directory snapshot mounted into a Runner container."""
 
     node_dir: str
     container_dir: str
+
+
+class CiCheckResult(BaseModel):
+    """Result of polling GitHub PR checks."""
+
+    status: CiStatus
+    details: str = ""
+
+
+class PrWorkflow(BaseModel):
+    """Persisted post-Draft-PR state for one ticket."""
+
+    repo: str
+    ticket_number: int
+    pr_number: int
+    branch: str
+    implement_provider: str
+    last_provider: str
+    state: PrWorkflowState
+    rework_count: int = 0
+    feedback: str = ""
 
 
 class Run(BaseModel):
