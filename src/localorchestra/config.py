@@ -1,0 +1,62 @@
+"""Configuration schema loaded from YAML or JSON files."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, Field
+
+
+class ProjectConfig(BaseModel):
+    """One repository registered with the Orchestrator."""
+
+    repo: str
+    clone_url: str | None = None
+    docker_image: str | None = None
+    check_commands: list[str] = Field(default_factory=list)
+    cache_volumes: dict[str, str] = Field(default_factory=dict)  # cache_name -> container_path
+
+
+class ProviderConfig(BaseModel):
+    """An AI subscription in the pool."""
+
+    name: str
+    cli_command: str
+    max_concurrent: int = 1
+    enabled: bool = True
+
+
+class WorkerNodeConfig(BaseModel):
+    """A physical or virtual environment (such as the Proxmox LXC) that hosts Runners."""
+
+    name: str
+    transport: str = "local"
+    max_concurrent: int = 1
+    mirror_base: str = "/var/cache/orchestrator/repos"
+    cache_base: str = "/var/cache/orchestrator/caches"
+
+
+class OrchestratorConfig(BaseModel):
+    """Top-level configuration."""
+
+    poll_interval_seconds: int = 60
+    implement_timeout_seconds: int = 1800
+    universal_docker_image: str = "localorchestra-runner:latest"
+
+    projects: list[ProjectConfig] = Field(default_factory=list)
+    providers: list[ProviderConfig] = Field(default_factory=list)
+    worker_nodes: list[WorkerNodeConfig] = Field(default_factory=list)
+
+    db_path: str = "orchestrator.db"
+
+
+def load_config(path: Path) -> OrchestratorConfig:
+    """Load configuration from a YAML or JSON file."""
+    text = path.read_text(encoding="utf-8")
+    if path.suffix in (".yaml", ".yml"):
+        data = yaml.safe_load(text) or {}
+    else:
+        data = json.loads(text)
+    return OrchestratorConfig.model_validate(data)
