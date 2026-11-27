@@ -76,6 +76,11 @@ CREATE TABLE IF NOT EXISTS escalated_tickets (
     escalated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     PRIMARY KEY (repo, ticket_number)
 );
+
+CREATE TABLE IF NOT EXISTS orchestrator_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 
@@ -416,6 +421,39 @@ class Database:
                 "SELECT repo, ticket_number, title, reason, escalated_at FROM escalated_tickets ORDER BY escalated_at DESC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def clear_escalated_ticket(self, repo: str, ticket_number: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM escalated_tickets WHERE repo = ? AND ticket_number = ?",
+                (repo, ticket_number),
+            )
+            self._conn.commit()
+
+    def delete_pr_lifecycle(self, repo: str, ticket_number: int) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM pr_lifecycles WHERE repo = ? AND ticket_number = ?",
+                (repo, ticket_number),
+            )
+            self._conn.commit()
+
+    # -- Orchestrator global state (pause/resume) -----------------------------
+
+    def is_paused(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM orchestrator_state WHERE key = 'paused'"
+            ).fetchone()
+            return row is not None and row["value"] == "1"
+
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO orchestrator_state (key, value) VALUES ('paused', ?)",
+                ("1" if paused else "0",),
+            )
+            self._conn.commit()
 
 
 def _now_str() -> str:

@@ -1,0 +1,12 @@
+projects:
+  - repo: Gelmi/LocalOrchestra
+    check_commands:
+      - uv run pytest
+    cache_volumes:
+      uv-cache: /home/runner/.cache/uv
+  - repo: Gelmi/ExampleFrontend
+    check_commands:
+      - pnpm test
+      - pnpm typecheck
+    cache_volumes:
+      pnpm-store: /home/runner/.local/share/pnpm/store

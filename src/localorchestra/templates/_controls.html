@@ -1,0 +1,9 @@
+<div id="controls-bar" style="display:flex; align-items:center; gap:0.75rem;">
+  {% if paused %}
+    <span class="badge warn">PAUSED</span>
+    <button class="btn" hx-post="/controls/pause" hx-target="#controls-bar" hx-swap="outerHTML">Resume Queue</button>
+  {% else %}
+    <span class="badge ok">RUNNING</span>
+    <button class="btn btn-warn" hx-post="/controls/pause" hx-target="#controls-bar" hx-swap="outerHTML">Pause Queue</button>
+  {% endif %}
+</div>

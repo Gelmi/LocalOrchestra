@@ -1,6 +1,9 @@
 {% extends "_base.html" %}
 {% block body %}
-  <h1>LocalOrchestra — Live Observability</h1>
+  <div class="header-bar">
+    <h1 style="margin:0;">LocalOrchestra — Live Observability</h1>
+    {% include "_controls.html" %}
+  </div>
   <div class="grid">
     <section class="card" id="nodes-panel" hx-get="/partials/nodes" hx-trigger="every 5s" hx-swap="innerHTML">
       {% include "_nodes.html" %}

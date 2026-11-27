@@ -1,4 +1,4 @@
-"""Embedded FastAPI + HTMX/Jinja2 Web Dashboard for live observability."""
+"""Embedded FastAPI + HTMX/Jinja2 Web Dashboard for observability and operational controls."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
@@ -16,6 +17,9 @@ from localorchestra.config import OrchestratorConfig
 from localorchestra.db import Database
 from localorchestra.models import NodeTelemetry, PrStage, Run, RunStatus
 from localorchestra.runner import Runner
+
+if TYPE_CHECKING:
+    from localorchestra.orchestrator import Orchestrator
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
 _TELEMETRY_TTL_SECONDS = 5.0
@@ -63,11 +67,16 @@ def create_dashboard_app(
     config: OrchestratorConfig,
     db: Database,
     runners: dict[str, Runner],
+    *,
+    orchestrator: Orchestrator | None = None,
 ) -> FastAPI:
-    """Create the FastAPI ASGI application serving the live Web Dashboard."""
+    """Create the FastAPI ASGI application serving the live Web Dashboard and controls."""
     app = FastAPI(title="LocalOrchestra Dashboard")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     telemetry_cache = _TelemetryCache(runners)
+
+    def _controls_context() -> dict:
+        return {"paused": db.is_paused()}
 
     def _queue_context() -> dict:
         cached = db.get_cached_tickets_by_repo()
@@ -180,7 +189,6 @@ def create_dashboard_app(
         if run is None:
             raise HTTPException(status_code=404, detail="Run not found")
         formatted = _format_run(run)
-        # HTMX stops polling when server responds with HTTP 286
         status_code = 286 if (stop_if_done and not formatted["is_active"]) else 200
         return templates.TemplateResponse(
             request,
@@ -193,6 +201,7 @@ def create_dashboard_app(
     def index(request: Request) -> HTMLResponse:
         ctx = {
             "request": request,
+            **_controls_context(),
             **_queue_context(),
             **_nodes_context(),
             **_providers_context(),
@@ -223,6 +232,45 @@ def create_dashboard_app(
     @app.get("/partials/runs/{run_id}/log", response_class=HTMLResponse)
     def partial_run_log(request: Request, run_id: str) -> HTMLResponse:
         return _render_log(request, run_id, "_log_body.html", stop_if_done=True)
+
+    # -- Operational controls (#9) --------------------------------------------
+
+    @app.post("/controls/pause", response_class=HTMLResponse)
+    def toggle_pause(request: Request) -> HTMLResponse:
+        db.set_paused(not db.is_paused())
+        return templates.TemplateResponse(request, "_controls.html", {"request": request, **_controls_context()})
+
+    @app.post("/controls/providers/{provider_name}/clear-cooldown", response_class=HTMLResponse)
+    def clear_provider_cooldown(request: Request, provider_name: str) -> HTMLResponse:
+        db.clear_cooldown(provider_name)
+        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+
+    @app.post("/controls/runs/{run_id}/cancel", response_class=HTMLResponse)
+    def cancel_active_run(request: Request, run_id: str) -> HTMLResponse:
+        if orchestrator is not None:
+            orchestrator.cancel_run(run_id)
+        else:
+            run = db.get_run(run_id)
+            if run and run.status in (RunStatus.QUEUED, RunStatus.RUNNING):
+                runner = runners.get(run.worker_node)
+                if runner is not None:
+                    runner.cleanup_orphaned_containers({run.id})
+                db.update_run_status(run.id, RunStatus.ABORTED, error="cancelled from dashboard")
+                db.release_claim(run.repo, run.ticket_number)
+        return templates.TemplateResponse(request, "_runs.html", {"request": request, **_runs_context()})
+
+    @app.post("/controls/tickets/requeue", response_class=HTMLResponse)
+    def requeue_ticket(
+        request: Request,
+        repo: str = Form(...),
+        ticket_number: int = Form(...),
+    ) -> HTMLResponse:
+        if orchestrator is not None:
+            orchestrator.requeue_ticket(repo, ticket_number)
+        else:
+            db.clear_escalated_ticket(repo, ticket_number)
+            db.release_claim(repo, ticket_number)
+        return templates.TemplateResponse(request, "_queue.html", {"request": request, **_queue_context()})
 
     return app
 

@@ -123,6 +123,53 @@ class Orchestrator:
 
         return aborted
 
+    def cancel_run(self, run_id: str) -> Run | None:
+        """Stop an active Run's container on its Worker Node and mark it aborted."""
+        run = self.db.get_run(run_id)
+        if run is None or run.status not in (RunStatus.QUEUED, RunStatus.RUNNING):
+            return run
+
+        runner = self.runners.get(run.worker_node)
+        if runner is not None:
+            try:
+                runner.cleanup_orphaned_containers({run.id})
+            except Exception as exc:
+                logger.warning("Failed to stop container for Run %s: %s", run.id[:8], exc)
+
+        self.db.update_run_status(run.id, RunStatus.ABORTED, error="cancelled from dashboard")
+        if self.db.get_pr_lifecycle(run.repo, run.ticket_number) is None:
+            self.db.release_claim(run.repo, run.ticket_number)
+            try:
+                self.tracker.remove_assignee(run.repo, run.ticket_number, self.tracker.assignee_name)
+            except Exception:
+                pass
+        return self.db.get_run(run.id)
+
+    def requeue_ticket(self, repo: str, ticket_number: int) -> bool:
+        """Return an escalated or stuck ticket back to the Frontier."""
+        self.db.clear_escalated_ticket(repo, ticket_number)
+        self.db.release_claim(repo, ticket_number)
+        lifecycle = self.db.get_pr_lifecycle(repo, ticket_number)
+        if lifecycle is not None:
+            if lifecycle.stage == PrStage.READY_FOR_HUMAN:
+                lifecycle.stage = PrStage.NEEDS_REWORK
+                lifecycle.rework_count = 0
+                self.db.upsert_pr_lifecycle(lifecycle)
+            elif lifecycle.stage != PrStage.COMPLETED:
+                self.db.delete_pr_lifecycle(repo, ticket_number)
+
+        ticket = self.tracker.get_ticket(repo, ticket_number)
+        if ticket is not None:
+            if TicketState.READY_FOR_HUMAN.value in ticket.labels:
+                self.tracker.swap_label(
+                    repo, ticket_number, TicketState.READY_FOR_HUMAN, TicketState.READY_FOR_AGENT
+                )
+            try:
+                self.tracker.remove_assignee(repo, ticket_number, self.tracker.assignee_name)
+            except Exception:
+                pass
+        return True
+
     def tick(self, *, wait: bool = True) -> list[Run]:
         """Poll all repositories fairly, reserve slots, and execute Runs concurrently.
 
@@ -131,6 +178,9 @@ class Orchestrator:
         submits Runs to a background pool without blocking the next poll interval.
         """
         self._prune_finished_futures()
+        if self.db.is_paused():
+            logger.info("Orchestrator is paused; skipping new Run dispatch")
+            return []
         prepared = self._collect_and_prepare()
 
         if not prepared:

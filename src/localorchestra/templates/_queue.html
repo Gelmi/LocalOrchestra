@@ -20,7 +20,7 @@
 {% if ready_for_human %}
 <h3>Ready for Human</h3>
 <table>
-  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th></tr></thead>
+  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th><th>Action</th></tr></thead>
   <tbody>
   {% for item in ready_for_human %}
     <tr>
@@ -28,6 +28,13 @@
       <td>{% if item.pr_url %}<a href="{{ item.pr_url }}" target="_blank">PR #{{ item.pr_number }}</a>{% else %}-{% endif %}</td>
       <td><span class="badge err">ready-for-human</span></td>
       <td>{{ item.rework_count }}</td>
+      <td>
+        <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
+          <input type="hidden" name="repo" value="{{ item.repo }}">
+          <input type="hidden" name="ticket_number" value="{{ item.ticket_number }}">
+          <button class="btn" type="submit">Requeue</button>
+        </form>
+      </td>
     </tr>
   {% endfor %}
   </tbody>
