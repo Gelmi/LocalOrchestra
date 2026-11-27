@@ -165,18 +165,19 @@ def test_polling_skips_claimed_or_actively_running_tickets() -> None:
     )
 
     first_runs = orch.tick()
-    second_runs = orch.tick()
-
-    # Only ticket #20 ran once; #21 was skipped because of its active Run
+    # Only ticket #20 ran implement once; #21 was skipped because of its active Run
     assert len(first_runs) == 1
     assert first_runs[0].ticket_number == 20
-    assert second_runs == []
-    assert len(runner.executions) == 1
+    assert first_runs[0].task == TaskType.IMPLEMENT
+
+    # Subsequent ticks advance #20 through review -> completed, never dispatching a duplicate implement
+    second_runs = orch.tick()
+    assert [r.task for r in second_runs] == [TaskType.REVIEW]
+    assert orch.tick() == []
 
     # Clearing assignee externally still does not bypass SQLite claim
     tracker.tickets[("Gelmi/DemoRepo", 20)].assignee = None
     assert orch.tick() == []
-    assert len(runner.executions) == 1
     db.close()
 
 

@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from localorchestra.models import Run, RunStatus, TaskType
+from localorchestra.models import PrLifecycle, PrStage, Run, RunStatus, TaskType
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -44,6 +44,20 @@ CREATE TABLE IF NOT EXISTS provider_cooldowns (
     provider TEXT PRIMARY KEY,
     until TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS pr_lifecycles (
+    repo TEXT NOT NULL,
+    ticket_number INTEGER NOT NULL,
+    pr_number INTEGER NOT NULL,
+    branch TEXT NOT NULL,
+    implement_provider TEXT NOT NULL,
+    tried_providers TEXT NOT NULL DEFAULT '[]',
+    stage TEXT NOT NULL,
+    rework_count INTEGER NOT NULL DEFAULT 0,
+    feedback TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    PRIMARY KEY (repo, ticket_number)
 );
 """
 
@@ -208,6 +222,43 @@ class Database:
     def is_provider_cooling(self, provider: str) -> bool:
         return self.get_cooldown(provider) is not None
 
+    # -- PR lifecycles --------------------------------------------------------
+
+    def upsert_pr_lifecycle(self, lifecycle: PrLifecycle) -> None:
+        self._conn.execute(
+            """INSERT OR REPLACE INTO pr_lifecycles
+               (repo, ticket_number, pr_number, branch, implement_provider,
+                tried_providers, stage, rework_count, feedback, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                lifecycle.repo,
+                lifecycle.ticket_number,
+                lifecycle.pr_number,
+                lifecycle.branch,
+                lifecycle.implement_provider,
+                json.dumps(lifecycle.tried_providers),
+                lifecycle.stage.value,
+                lifecycle.rework_count,
+                lifecycle.feedback,
+                _now_str(),
+            ),
+        )
+        self._conn.commit()
+
+    def get_pr_lifecycle(self, repo: str, ticket_number: int) -> PrLifecycle | None:
+        row = self._conn.execute(
+            "SELECT * FROM pr_lifecycles WHERE repo = ? AND ticket_number = ?",
+            (repo, ticket_number),
+        ).fetchone()
+        return _row_to_pr_lifecycle(row) if row else None
+
+    def get_active_pr_lifecycles(self, repo: str) -> list[PrLifecycle]:
+        rows = self._conn.execute(
+            "SELECT * FROM pr_lifecycles WHERE repo = ? AND stage IN ('awaiting_ci', 'awaiting_review', 'needs_rework') ORDER BY ticket_number",
+            (repo,),
+        ).fetchall()
+        return [_row_to_pr_lifecycle(r) for r in rows]
+
 
 def _now_str() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -225,3 +276,11 @@ def _row_to_run(row: sqlite3.Row) -> Run:
         d["summary_artifact"] = json.loads(d["summary_artifact"])
     d.pop("created_at", None)
     return Run.model_validate(d)
+
+
+def _row_to_pr_lifecycle(row: sqlite3.Row) -> PrLifecycle:
+    d = dict(row)
+    d["stage"] = PrStage(d["stage"])
+    d["tried_providers"] = json.loads(d.get("tried_providers") or "[]")
+    d.pop("updated_at", None)
+    return PrLifecycle.model_validate(d)

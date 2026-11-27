@@ -76,14 +76,21 @@ class ProviderAdapter(ABC):
         return None
 
     @abstractmethod
-    def base_args(self) -> list[str]:
+    def base_args(self, *, effort_override: str | None = None) -> list[str]:
         """Base CLI arguments before optional --model and prompt substitution."""
 
-    def build_container_command(self, prompt_path: str = "/run/prompt.txt") -> list[str]:
+    def build_container_command(
+        self,
+        prompt_path: str = "/run/prompt.txt",
+        *,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+    ) -> list[str]:
         """Build the command executed inside the disposable Runner container."""
-        args = [*self.base_args()]
-        if self._model:
-            args.extend(["--model", self._model])
+        args = [*self.base_args(effort_override=effort_override)]
+        model = model_override or self._model
+        if model:
+            args.extend(["--model", model])
         return ["sh", "-lc", f"{shlex.join(args)} \"$(cat {shlex.quote(prompt_path)})\""]
 
     def build_env(
@@ -169,7 +176,7 @@ class ClaudeAdapter(ProviderAdapter):
     def default_env_vars(self) -> list[str]:
         return ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
 
-    def base_args(self) -> list[str]:
+    def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return [
             "claude", "--print", "--output-format", "json",
             "--dangerously-skip-permissions", "--max-turns", "50",
@@ -187,10 +194,11 @@ class AgyGeminiAdapter(ProviderAdapter):
     def default_container_session_dir(self) -> str:
         return "/root/.gemini"
 
-    def base_args(self) -> list[str]:
+    def base_args(self, *, effort_override: str | None = None) -> list[str]:
         args = ["agy", "--print", "--output-format", "json", "--dangerously-skip-permissions"]
-        if self._effort:
-            args.extend(["--effort", self._effort])
+        effort = effort_override or self._effort
+        if effort:
+            args.extend(["--effort", effort])
         return args
 
 
@@ -209,7 +217,7 @@ class CodexAdapter(ProviderAdapter):
     def default_container_session_dir(self) -> str:
         return "/root/.codex"
 
-    def base_args(self) -> list[str]:
+    def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox"]
 
 
@@ -228,7 +236,7 @@ class OpenCodeAdapter(ProviderAdapter):
     def default_container_session_dir(self) -> str:
         return "/root/.local/share/opencode"
 
-    def base_args(self) -> list[str]:
+    def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["opencode", "run"]
 
 
@@ -252,11 +260,22 @@ class FakeProvider(ProviderAdapter):
     def default_name(self) -> str:
         return "fake"
 
-    def base_args(self) -> list[str]:
+    def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["fake-agent"]
 
-    def build_container_command(self, prompt_path: str = "/run/prompt.txt") -> list[str]:
-        return ["fake-agent", "--prompt-file", prompt_path]
+    def build_container_command(
+        self,
+        prompt_path: str = "/run/prompt.txt",
+        *,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+    ) -> list[str]:
+        cmd = ["fake-agent", "--prompt-file", prompt_path]
+        if model_override:
+            cmd.extend(["--model", model_override])
+        if effort_override:
+            cmd.extend(["--effort", effort_override])
+        return cmd
 
     def parse_result(
         self,

@@ -166,3 +166,28 @@ def test_docker_runner_removes_container_on_timeout() -> None:
     assert res.success is False
     assert "timed out" in res.error
     assert ["docker", "rm", "-f", "orch-run-timeout-1"] in transport.commands
+
+
+def test_create_run_clone_checks_out_existing_pr_branch(tmp_path: Path) -> None:
+    upstream, seed_work = _init_upstream_bare_repo(tmp_path)
+    subprocess.run(["git", "-C", str(seed_work), "checkout", "-b", "orch/55-existing"], check=True, capture_output=True)
+    (seed_work / "pr_file.txt").write_text("from pr\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed_work), "add", "pr_file.txt"], check=True)
+    subprocess.run(["git", "-C", str(seed_work), "commit", "-m", "PR commit"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed_work), "push", "origin", "orch/55-existing"], check=True, capture_output=True)
+
+    node = WorkerNodeConfig(
+        name="local-lxc",
+        mirror_base=str(tmp_path / "mirrors"),
+        cache_base=str(tmp_path / "caches"),
+    )
+    project = ProjectConfig(repo="Gelmi/DemoRepo", clone_url=str(upstream))
+    runner = DockerRunner(LocalTransport(), node)
+
+    workdir, repo_dir = runner.create_run_clone(
+        project, "run-review-55", "orch/55-existing", checkout_existing=True
+    )
+    try:
+        assert (Path(repo_dir) / "pr_file.txt").read_text(encoding="utf-8") == "from pr\n"
+    finally:
+        runner.cleanup_workdir(workdir)
