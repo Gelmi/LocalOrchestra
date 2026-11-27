@@ -5,10 +5,14 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 
+import uvicorn
+
 from localorchestra.config import load_config
+from localorchestra.dashboard import create_dashboard_app
 from localorchestra.db import Database
 from localorchestra.orchestrator import Orchestrator
 from localorchestra.provider import build_provider_adapters
@@ -49,6 +53,23 @@ def run_cli() -> None:
         runs = orchestrator.tick()
         print(f"Dispatched {len(runs)} run(s)")
         return
+
+    if config.dashboard_enabled:
+        app = create_dashboard_app(config, db, runners)
+        server = uvicorn.Server(
+            uvicorn.Config(
+                app,
+                host=config.dashboard_bind,
+                port=config.dashboard_port,
+                log_level="warning",
+            )
+        )
+        threading.Thread(target=server.run, daemon=True).start()
+        logging.getLogger().info(
+            "Web Dashboard listening on http://%s:%d",
+            config.dashboard_bind,
+            config.dashboard_port,
+        )
 
     # Main polling loop (non-blocking dispatch every poll_interval_seconds)
     logging.getLogger().info("LocalOrchestra started. Polling every %ds.", config.poll_interval_seconds)

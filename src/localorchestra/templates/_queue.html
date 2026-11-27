@@ -1,0 +1,49 @@
+<h2>Frontier &amp; PR Lifecycles</h2>
+{% if lifecycles %}
+<table>
+  <thead>
+    <tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th><th>Implementer</th></tr>
+  </thead>
+  <tbody>
+  {% for lc in lifecycles %}
+    <tr>
+      <td><a href="{{ lc.issue_url }}" target="_blank">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
+      <td><a href="{{ lc.pr_url }}" target="_blank">PR #{{ lc.pr_number }}</a></td>
+      <td>
+        {% if lc.stage == "completed" %}
+          <span class="badge ok">{{ lc.stage }}</span>
+        {% elif lc.stage == "ready_for_human" %}
+          <span class="badge err">{{ lc.stage }}</span>
+        {% else %}
+          <span class="badge info">{{ lc.stage }}</span>
+        {% endif %}
+      </td>
+      <td>{{ lc.rework_count }}</td>
+      <td>{{ lc.implement_provider }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if frontier_items %}
+<table style="margin-top: 0.75rem;">
+  <thead>
+    <tr><th>Cached Ticket</th><th>Title</th><th>Claimed</th><th>Blockers</th></tr>
+  </thead>
+  <tbody>
+  {% for item in frontier_items %}
+    <tr>
+      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
+      <td>{{ item.title }}</td>
+      <td>{{ "yes" if item.claimed else "no" }}</td>
+      <td>{{ item.open_blockers }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if not lifecycles and not frontier_items %}
+<p class="muted">No active tickets or PR lifecycles cached yet.</p>
+{% endif %}

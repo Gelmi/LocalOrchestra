@@ -1,0 +1,27 @@
+<h2>Worker Nodes</h2>
+<table>
+  <thead>
+    <tr><th>Node</th><th>Transport</th><th>Priority</th><th>Status</th><th>RAM Free</th><th>Load 1m</th><th>Slots</th></tr>
+  </thead>
+  <tbody>
+  {% for node in nodes %}
+    <tr>
+      <td>{{ node.name }}</td>
+      <td>{{ node.transport }} ({{ node.address }})</td>
+      <td>{{ node.priority }}</td>
+      <td>
+        {% if node.telemetry and node.telemetry.reachable and node.telemetry.docker_ready %}
+          <span class="badge ok">online</span>
+        {% elif node.telemetry and node.telemetry.reachable %}
+          <span class="badge warn">no-docker</span>
+        {% else %}
+          <span class="badge err">offline</span>
+        {% endif %}
+      </td>
+      <td>{{ node.telemetry.free_ram_mb ~ " MB" if node.telemetry else "-" }}</td>
+      <td>{{ "%.2f"|format(node.telemetry.load_avg_1m) if node.telemetry else "-" }}</td>
+      <td>{{ node.active_runs }}/{{ node.max_concurrent }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>

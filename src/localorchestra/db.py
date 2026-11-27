@@ -187,6 +187,14 @@ class Database:
             row = self._conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
             return _row_to_run(row) if row else None
 
+    def list_recent_runs(self, limit: int = 50) -> list[Run]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_row_to_run(r) for r in rows]
+
     def has_active_run(self, repo: str, ticket_number: int) -> bool:
         with self._lock:
             row = self._conn.execute(
@@ -291,6 +299,27 @@ class Database:
     def is_provider_cooling(self, provider: str) -> bool:
         return self.get_cooldown(provider) is not None
 
+    def list_cooldowns(self) -> dict[str, tuple[datetime, str]]:
+        """Return active cooldowns mapping provider -> (until, reason)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT provider, until, reason FROM provider_cooldowns"
+            ).fetchall()
+            now = datetime.now(timezone.utc)
+            active: dict[str, tuple[datetime, str]] = {}
+            expired: list[str] = []
+            for row in rows:
+                until = datetime.fromisoformat(row["until"])
+                if until <= now:
+                    expired.append(row["provider"])
+                else:
+                    active[row["provider"]] = (until, row["reason"] or "")
+            for p in expired:
+                self._conn.execute("DELETE FROM provider_cooldowns WHERE provider = ?", (p,))
+            if expired:
+                self._conn.commit()
+            return active
+
     # -- PR lifecycles --------------------------------------------------------
 
     def upsert_pr_lifecycle(self, lifecycle: PrLifecycle) -> None:
@@ -331,6 +360,14 @@ class Database:
             ).fetchall()
             return [_row_to_pr_lifecycle(r) for r in rows]
 
+    def list_all_pr_lifecycles(self, limit: int = 100) -> list[PrLifecycle]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pr_lifecycles ORDER BY updated_at DESC, rowid DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [_row_to_pr_lifecycle(r) for r in rows]
+
     # -- Conditional polling ETag cache ---------------------------------------
 
     def get_repo_poll_cache(self, repo: str) -> tuple[str | None, list[Ticket]]:
@@ -342,6 +379,14 @@ class Database:
                 return None, []
             raw_list = json.loads(row["tickets_json"])
             return row["etag"], [Ticket.model_validate(item) for item in raw_list]
+
+    def get_cached_tickets_by_repo(self) -> dict[str, list[Ticket]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT repo, tickets_json FROM repo_etags").fetchall()
+            return {
+                row["repo"]: [Ticket.model_validate(item) for item in json.loads(row["tickets_json"])]
+                for row in rows
+            }
 
     def set_repo_poll_cache(self, repo: str, etag: str, tickets: list[Ticket]) -> None:
         with self._lock:

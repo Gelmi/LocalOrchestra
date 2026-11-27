@@ -1,0 +1,33 @@
+<h2>Run History</h2>
+{% if runs %}
+<table>
+  <thead>
+    <tr><th>Run</th><th>Issue</th><th>Task</th><th>Provider</th><th>Worker Node</th><th>Duration</th><th>Status</th><th>PR</th><th>Logs</th></tr>
+  </thead>
+  <tbody>
+  {% for run in runs %}
+    <tr>
+      <td>{{ run.short_id }}</td>
+      <td><a href="{{ run.issue_url }}" target="_blank">{{ run.repo }}#{{ run.ticket_number }}</a></td>
+      <td>{{ run.task }}</td>
+      <td>{{ run.provider }}</td>
+      <td>{{ run.worker_node }}</td>
+      <td>{{ run.duration }}</td>
+      <td>
+        {% if run.status == "succeeded" %}
+          <span class="badge ok">{{ run.status }}</span>
+        {% elif run.status == "running" or run.status == "queued" %}
+          <span class="badge info">{{ run.status }}</span>
+        {% else %}
+          <span class="badge err">{{ run.status }}</span>
+        {% endif %}
+      </td>
+      <td>{% if run.pr_url %}<a href="{{ run.pr_url }}" target="_blank">#{{ run.pr_number }}</a>{% else %}-{% endif %}</td>
+      <td><a href="/runs/{{ run.id }}/log">view</a></td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}
+<p class="muted">No Runs recorded yet.</p>
+{% endif %}

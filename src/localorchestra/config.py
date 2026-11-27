@@ -105,6 +105,9 @@ class OrchestratorConfig(BaseModel):
 
     db_path: str = "orchestrator.db"
     log_dir: str = "logs/runs"
+    dashboard_enabled: bool = True
+    dashboard_bind: str = "0.0.0.0"
+    dashboard_port: int = 8420
 
 
 def _parse_structured_file(path: Path) -> dict | list:
