@@ -647,12 +647,31 @@ class Orchestrator:
         return adapter, pc
 
     def _select_worker_node(self) -> tuple[WorkerNodeConfig | None, Runner | None]:
-        for node in self.config.worker_nodes:
+        for node in sorted(self.config.worker_nodes, key=lambda n: n.priority):
             if self.db.count_active_runs_on_node(node.name) >= node.max_concurrent:
                 continue
             runner = self.runners.get(node.name)
-            if runner:
-                return node, runner
+            if runner is None:
+                continue
+            telemetry = runner.get_telemetry()
+            if not telemetry.reachable:
+                logger.info("Worker Node %s unreachable, skipping", node.name)
+                continue
+            if telemetry.free_ram_mb < node.min_free_ram_mb:
+                logger.info(
+                    "Worker Node %s low RAM (%d MB < %d MB), skipping",
+                    node.name, telemetry.free_ram_mb, node.min_free_ram_mb,
+                )
+                continue
+            if node.max_load_avg is not None and telemetry.load_avg_1m > node.max_load_avg:
+                logger.info(
+                    "Worker Node %s high load (%.2f > %.2f), skipping",
+                    node.name, telemetry.load_avg_1m, node.max_load_avg,
+                )
+                continue
+            if telemetry.active_containers >= node.max_concurrent:
+                continue
+            return node, runner
         return None, None
 
     def _release_ticket(self, ticket: Ticket) -> None:

@@ -12,7 +12,7 @@ from localorchestra.config import load_config
 from localorchestra.db import Database
 from localorchestra.orchestrator import Orchestrator
 from localorchestra.provider import build_provider_adapters
-from localorchestra.runner import DockerRunner, LocalTransport
+from localorchestra.runner import build_runners
 from localorchestra.tracker import GitHubTracker
 
 
@@ -40,13 +40,7 @@ def run_cli() -> None:
     tracker = GitHubTracker()
 
     providers = build_provider_adapters(config.providers)
-
-    # Build runners (V1: only local)
-    runners = {}
-    for nc in config.worker_nodes:
-        if nc.transport == "local":
-            transport = LocalTransport()
-            runners[nc.name] = DockerRunner(transport, nc)
+    runners = build_runners(config.worker_nodes)
 
     orchestrator = Orchestrator(config, db, tracker, providers, runners)
 

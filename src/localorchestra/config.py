@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 from localorchestra.models import TaskType
@@ -52,11 +52,24 @@ class WorkerNodeConfig(BaseModel):
     """A physical or virtual environment (such as the Proxmox LXC) that hosts Runners."""
 
     name: str
-    transport: str = "local"
+    transport: str = "local"  # "local" or "ssh"
+    address: str | None = None  # LAN IP/DNS or Tailscale address for SSH
+    ssh_user: str | None = None
+    ssh_port: int = 22
+    ssh_key_path: str | None = None
+    priority: int = 100  # lower value = preferred
     max_concurrent: int = 1
+    min_free_ram_mb: int = 0
+    max_load_avg: float | None = None
     mirror_base: str = "/var/cache/orchestrator/repos"
     cache_base: str = "/var/cache/orchestrator/caches"
     provider_credentials: dict[str, ProviderCredentialsConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _validate_ssh_address(self) -> WorkerNodeConfig:
+        if self.transport == "ssh" and not self.address:
+            raise ValueError(f"WorkerNodeConfig '{self.name}' with transport='ssh' requires 'address'")
+        return self
 
 
 class OrchestratorConfig(BaseModel):
