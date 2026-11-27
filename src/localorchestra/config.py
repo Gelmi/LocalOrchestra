@@ -9,6 +9,9 @@ import yaml
 from pydantic import BaseModel, Field
 
 
+from localorchestra.models import TaskType
+
+
 class ProjectConfig(BaseModel):
     """One repository registered with the Orchestrator."""
 
@@ -24,7 +27,13 @@ class ProviderConfig(BaseModel):
 
     name: str
     cli_command: str
+    model: str | None = None
+    effort: str | None = None
     max_concurrent: int = 1
+    cooldown_seconds: int = 1800
+    session_dir: str | None = None
+    container_session_dir: str | None = None
+    env_vars: list[str] = Field(default_factory=list)
     enabled: bool = True
 
 
@@ -44,6 +53,7 @@ class OrchestratorConfig(BaseModel):
     poll_interval_seconds: int = 60
     implement_timeout_seconds: int = 1800
     universal_docker_image: str = "localorchestra-runner:latest"
+    task_preferences: dict[TaskType, list[str]] = Field(default_factory=dict)
 
     projects: list[ProjectConfig] = Field(default_factory=list)
     providers: list[ProviderConfig] = Field(default_factory=list)

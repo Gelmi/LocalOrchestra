@@ -86,6 +86,7 @@ class Runner(ABC):
         provider_env: dict[str, str],
         docker_image: str,
         timeout_seconds: int,
+        session_dir_mount: tuple[str, str] | None = None,
     ) -> RunnerResult:
         """Execute a Run inside a fresh container and return the result."""
 
@@ -172,6 +173,7 @@ class DockerRunner(Runner):
         provider_env: dict[str, str],
         docker_image: str,
         timeout_seconds: int,
+        session_dir_mount: tuple[str, str] | None = None,
     ) -> RunnerResult:
         try:
             workdir, repo_dir = self.create_run_clone(project, run_id, branch_name)
@@ -198,6 +200,19 @@ class DockerRunner(Runner):
             "-v", f"{prompt_file}:/run/prompt.txt:ro",
             "-v", f"{summary_file}:/run/summary.json",
         ]
+        if session_dir_mount:
+            node_session_dir, container_session_dir = session_dir_mount
+            snapshot_dir = f"{workdir}/session"
+            cp_res = self._transport.exec(["cp", "-a", node_session_dir, snapshot_dir], timeout=30)
+            if cp_res.returncode != 0:
+                return RunnerResult(
+                    success=False,
+                    error=f"Failed to snapshot session dir: {cp_res.stderr}",
+                    workdir=workdir,
+                    repo_dir=repo_dir,
+                )
+            volume_flags.extend(["-v", f"{snapshot_dir}:{container_session_dir}"])
+
         for cache_name, container_path in project.cache_volumes.items():
             node_cache_dir = f"{self._node.cache_base}/{cache_name}"
             self._transport.exec(["mkdir", "-p", node_cache_dir])
@@ -355,6 +370,7 @@ class FakeRunner(Runner):
         provider_env: dict[str, str],
         docker_image: str,
         timeout_seconds: int,
+        session_dir_mount: tuple[str, str] | None = None,
     ) -> RunnerResult:
         self.executions.append(
             {
@@ -366,6 +382,7 @@ class FakeRunner(Runner):
                 "provider_env": provider_env,
                 "docker_image": docker_image,
                 "timeout_seconds": timeout_seconds,
+                "session_dir_mount": session_dir_mount,
             }
         )
         if not self._succeed:

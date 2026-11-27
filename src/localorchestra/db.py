@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS claims (
     claimed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
     PRIMARY KEY (repo, ticket_number)
 );
+
+CREATE TABLE IF NOT EXISTS provider_cooldowns (
+    provider TEXT PRIMARY KEY,
+    until TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -171,6 +177,36 @@ class Database:
             (value,),
         ).fetchone()
         return int(row[0])
+
+    # -- Provider cooldowns (Circuit Breaker) ---------------------------------
+
+    def set_cooldown(self, provider: str, until: datetime, reason: str = "") -> None:
+        self._conn.execute(
+            "INSERT OR REPLACE INTO provider_cooldowns (provider, until, reason) VALUES (?, ?, ?)",
+            (provider, _dt_str(until), reason),
+        )
+        self._conn.commit()
+
+    def get_cooldown(self, provider: str) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT until FROM provider_cooldowns WHERE provider = ?", (provider,)
+        ).fetchone()
+        if row is None:
+            return None
+        until = datetime.fromisoformat(row["until"])
+        if until <= datetime.now(timezone.utc):
+            self.clear_cooldown(provider)
+            return None
+        return until
+
+    def clear_cooldown(self, provider: str) -> None:
+        self._conn.execute(
+            "DELETE FROM provider_cooldowns WHERE provider = ?", (provider,)
+        )
+        self._conn.commit()
+
+    def is_provider_cooling(self, provider: str) -> bool:
+        return self.get_cooldown(provider) is not None
 
 
 def _now_str() -> str:

@@ -13,6 +13,8 @@ class TaskType(str, enum.Enum):
     """The kind of work a Run performs."""
 
     IMPLEMENT = "implement"
+    REVIEW = "review"
+    REWORK = "rework"
 
 
 class RunStatus(str, enum.Enum):
