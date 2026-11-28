@@ -85,6 +85,10 @@ class TicketTracker(ABC):
     def mark_pr_ready(self, repo: str, pr_number: int) -> None:
         """Promote a Draft PR to Ready for Review (never merges)."""
 
+    def get_pr_state(self, repo: str, pr_number: int) -> str:
+        """Return Git Host PR state (`OPEN`, `MERGED`, or `CLOSED`)."""
+        return "OPEN"
+
 
 class GitHubTracker(TicketTracker):
     """Implementation that shells out to `gh` CLI."""
@@ -259,6 +263,15 @@ class GitHubTracker(TicketTracker):
     def mark_pr_ready(self, repo: str, pr_number: int) -> None:
         self._gh("pr", "ready", str(pr_number), "-R", repo)
 
+    def get_pr_state(self, repo: str, pr_number: int) -> str:
+        raw = self._gh(
+            "pr", "view", str(pr_number),
+            "-R", repo,
+            "--json", "state",
+            "--jq", ".state",
+        )
+        return raw.strip().upper() or "OPEN"
+
     @staticmethod
     def _gh(*args: str) -> str:
         cmd = ["gh", *args]
@@ -319,6 +332,7 @@ class FakeTracker(TicketTracker):
         self.comments: list[tuple[str, int, str]] = []
         self.pr_comments: list[tuple[str, int, str]] = []
         self.ci_results: dict[tuple[str, int], CiCheckResult] = {}
+        self.pr_states: dict[tuple[str, int], str] = {}
         self.prs: list[dict] = []
         self.ready_prs: set[int] = set()
         self.repo_etags: dict[str, str] = {}
@@ -447,3 +461,24 @@ class FakeTracker(TicketTracker):
             for pr in self.prs:
                 if pr["number"] == pr_number:
                     pr["draft"] = False
+
+    def set_pr_state(self, repo: str, pr_number: int, state: str) -> None:
+        with self._lock:
+            normalized = state.upper()
+            self.pr_states[(repo, pr_number)] = normalized
+            for pr in self.prs:
+                if pr["repo"] == repo and pr["number"] == pr_number:
+                    pr["state"] = normalized
+                    if normalized == "MERGED":
+                        pr["merged"] = True
+
+    def get_pr_state(self, repo: str, pr_number: int) -> str:
+        with self._lock:
+            if (repo, pr_number) in self.pr_states:
+                return self.pr_states[(repo, pr_number)]
+            for pr in self.prs:
+                if pr["repo"] == repo and pr["number"] == pr_number:
+                    if pr.get("merged"):
+                        return "MERGED"
+                    return str(pr.get("state") or "OPEN").upper()
+            return "OPEN"

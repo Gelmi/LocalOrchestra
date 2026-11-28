@@ -123,7 +123,38 @@ class Orchestrator:
         for repo, ticket_number in tickets_to_release:
             self._release_ticket_claim(repo, ticket_number)
 
+        self.reconcile_pr_lifecycles()
         return aborted
+
+    def reconcile_pr_lifecycles(self) -> int:
+        """Transition any merged or closed PR lifecycles out of the active Queue."""
+        reconciled = 0
+        for project in self.config.projects:
+            for lifecycle in self.db.get_open_pr_lifecycles(project.repo):
+                try:
+                    state = self.tracker.get_pr_state(project.repo, lifecycle.pr_number)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to check PR #%d state on %s: %s",
+                        lifecycle.pr_number,
+                        project.repo,
+                        exc,
+                    )
+                    continue
+                if state == "MERGED":
+                    lifecycle.stage = PrStage.MERGED
+                    self.db.upsert_pr_lifecycle(lifecycle)
+                    self.db.release_claim(lifecycle.repo, lifecycle.ticket_number)
+                    self.db.clear_escalated_ticket(lifecycle.repo, lifecycle.ticket_number)
+                    reconciled += 1
+                    logger.info("PR #%d on %s merged; removed from Queue", lifecycle.pr_number, project.repo)
+                elif state == "CLOSED":
+                    lifecycle.stage = PrStage.CLOSED
+                    self.db.upsert_pr_lifecycle(lifecycle)
+                    self.db.release_claim(lifecycle.repo, lifecycle.ticket_number)
+                    reconciled += 1
+                    logger.info("PR #%d on %s closed; removed from Queue", lifecycle.pr_number, project.repo)
+        return reconciled
 
     def cancel_run(self, run_id: str) -> Run | None:
         """Stop an active Run's container on its Worker Node and mark it aborted."""
@@ -149,7 +180,11 @@ class Orchestrator:
         self.db.reset_failed_runs(repo, ticket_number)
         self._release_ticket_claim(repo, ticket_number)
         lifecycle = self.db.get_pr_lifecycle(repo, ticket_number)
-        if lifecycle is not None and lifecycle.stage != PrStage.COMPLETED:
+        if lifecycle is not None and lifecycle.stage not in (
+            PrStage.COMPLETED,
+            PrStage.MERGED,
+            PrStage.CLOSED,
+        ):
             if lifecycle.stage == PrStage.READY_FOR_HUMAN:
                 lifecycle.stage = PrStage.NEEDS_REWORK
             lifecycle.rework_count = 0
@@ -171,6 +206,7 @@ class Orchestrator:
         submits Runs to a background pool without blocking the next poll interval.
         """
         self._prune_finished_futures()
+        self.reconcile_pr_lifecycles()
         if self.db.is_paused():
             logger.info("Orchestrator is paused; skipping new Run dispatch")
             return []

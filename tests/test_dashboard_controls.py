@@ -375,3 +375,59 @@ def test_runner_dockerfile_and_lxc_systemd_packaging_present_and_valid(tmp_path:
     assert len(cfg.projects) == 2
     assert len(cfg.providers) == 4
     assert len(cfg.worker_nodes) == 2
+
+
+def test_merged_and_closed_prs_are_reconciled_and_removed_from_dashboard_queue(tmp_path: Path) -> None:
+    client, orch, db, tracker, _ = _setup_app(tmp_path)
+    try:
+        db.try_claim("Gelmi/DemoRepo", 18, "run-18")
+        db.upsert_pr_lifecycle(
+            PrLifecycle(
+                repo="Gelmi/DemoRepo",
+                ticket_number=18,
+                pr_number=20,
+                branch="orch/18-health",
+                implement_provider="claude",
+                tried_providers=["claude"],
+                stage=PrStage.COMPLETED,
+                rework_count=0,
+            )
+        )
+        db.upsert_pr_lifecycle(
+            PrLifecycle(
+                repo="Gelmi/DemoRepo",
+                ticket_number=19,
+                pr_number=21,
+                branch="orch/19-closed",
+                implement_provider="claude",
+                tried_providers=["claude"],
+                stage=PrStage.AWAITING_REVIEW,
+                rework_count=0,
+            )
+        )
+
+        # Before merge/close, PR #20 appears in Review-Ready PRs
+        q_before = client.get("/partials/queue")
+        assert q_before.status_code == 200
+        assert "PR #20" in q_before.text
+        assert "PR #21" in q_before.text
+
+        # Once merged/closed on GitHub, reconciliation transitions them out of the Queue (even if paused)
+        tracker.set_pr_state("Gelmi/DemoRepo", 20, "MERGED")
+        tracker.set_pr_state("Gelmi/DemoRepo", 21, "CLOSED")
+        db.set_paused(True)
+        assert orch.tick() == []
+
+        lc20 = db.get_pr_lifecycle("Gelmi/DemoRepo", 18)
+        lc21 = db.get_pr_lifecycle("Gelmi/DemoRepo", 19)
+        assert lc20 is not None and lc20.stage == PrStage.MERGED
+        assert lc21 is not None and lc21.stage == PrStage.CLOSED
+        assert db.is_claimed("Gelmi/DemoRepo", 18) is False
+
+        q_after = client.get("/partials/queue")
+        assert q_after.status_code == 200
+        assert "PR #20" not in q_after.text
+        assert "PR #21" not in q_after.text
+    finally:
+        orch.shutdown()
+        db.close()

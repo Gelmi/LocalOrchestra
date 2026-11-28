@@ -54,6 +54,8 @@ class PrStage(enum.StrEnum):
     NEEDS_REWORK = "needs_rework"
     READY_FOR_HUMAN = "ready_for_human"
     COMPLETED = "completed"
+    MERGED = "merged"
+    CLOSED = "closed"
 
 
 class Ticket(BaseModel):

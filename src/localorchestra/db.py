@@ -265,7 +265,7 @@ class Database:
                 """SELECT c.repo, c.ticket_number
                    FROM claims c
                    LEFT JOIN runs r ON r.id = c.run_id AND r.status IN (?, ?)
-                   LEFT JOIN pr_lifecycles p ON p.repo = c.repo AND p.ticket_number = c.ticket_number
+                   LEFT JOIN pr_lifecycles p ON p.repo = c.repo AND p.ticket_number = c.ticket_number AND p.stage NOT IN ('merged', 'closed')
                    WHERE r.id IS NULL AND p.repo IS NULL""",
                 (RunStatus.QUEUED.value, RunStatus.RUNNING.value),
             ).fetchall()
@@ -391,6 +391,15 @@ class Database:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM pr_lifecycles WHERE repo = ? AND stage IN ('awaiting_ci', 'awaiting_review', 'needs_rework') ORDER BY ticket_number",
+                (repo,),
+            ).fetchall()
+            return [_row_to_pr_lifecycle(r) for r in rows]
+
+    def get_open_pr_lifecycles(self, repo: str) -> list[PrLifecycle]:
+        """Return PR lifecycles not yet known to be merged or closed."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM pr_lifecycles WHERE repo = ? AND stage NOT IN ('merged', 'closed') ORDER BY ticket_number",
                 (repo,),
             ).fetchall()
             return [_row_to_pr_lifecycle(r) for r in rows]

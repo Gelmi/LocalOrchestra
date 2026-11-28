@@ -84,7 +84,11 @@ def create_dashboard_app(
     def _queue_context() -> dict:
         cached = db.get_cached_tickets_by_repo()
         lifecycles = db.list_all_pr_lifecycles()
-        lifecycle_by_key = {(lc.repo, lc.ticket_number): lc for lc in lifecycles}
+        open_lifecycle_keys = {
+            (lc.repo, lc.ticket_number)
+            for lc in lifecycles
+            if lc.stage not in (PrStage.MERGED, PrStage.CLOSED)
+        }
         escalated = db.list_escalated_tickets()
 
         eligible: list[dict] = []
@@ -104,7 +108,7 @@ def create_dashboard_app(
                     active.append(entry)
                 elif ticket.open_blockers > 0:
                     blocked.append(entry)
-                elif ticket.assignee is None and (project.repo, ticket.number) not in lifecycle_by_key:
+                elif ticket.assignee is None and (project.repo, ticket.number) not in open_lifecycle_keys:
                     eligible.append(entry)
 
         review_ready = [_format_lifecycle(lc) for lc in lifecycles if lc.stage == PrStage.COMPLETED]
