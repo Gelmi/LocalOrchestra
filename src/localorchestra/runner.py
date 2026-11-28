@@ -197,6 +197,19 @@ class RunnerResult:
 class Runner(ABC):
     """Manages disposable Runner containers on a Worker Node."""
 
+    _push_err_local: threading.local
+
+    @property
+    def last_push_error(self) -> str:
+        """Return stderr from the most recent failed `push_branch` on this thread."""
+        local = getattr(self, "_push_err_local", None)
+        return str(getattr(local, "error", "")) if local is not None else ""
+
+    def _set_push_error(self, message: str) -> None:
+        if not hasattr(self, "_push_err_local"):
+            self._push_err_local = threading.local()
+        self._push_err_local.error = message
+
     @abstractmethod
     def get_telemetry(self) -> NodeTelemetry:
         """Probe live health of the underlying Worker Node."""
@@ -492,14 +505,18 @@ class DockerRunner(Runner):
 
     def push_branch(self, repo_dir: str, branch_name: str) -> bool:
         if not repo_dir:
+            self._set_push_error("missing repository directory")
             return False
         res = self._transport.exec(
             ["git", "-C", repo_dir, "push", "-u", "origin", branch_name],
             timeout=120,
         )
         if res.returncode != 0:
-            logger.error("git push failed: %s", res.stderr)
+            err = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+            self._set_push_error(err)
+            logger.error("git push failed: %s", err)
             return False
+        self._set_push_error("")
         return True
 
     def cleanup_workdir(self, workdir: str) -> None:
@@ -714,7 +731,11 @@ class FakeRunner(Runner):
 
     def push_branch(self, repo_dir: str, branch_name: str) -> bool:
         self.pushed_branches.append((repo_dir, branch_name))
-        return self._push_succeed
+        if not self._push_succeed:
+            self._set_push_error("fake push failure")
+            return False
+        self._set_push_error("")
+        return True
 
     def cleanup_workdir(self, workdir: str) -> None:
         self.cleaned_workdirs.append(workdir)

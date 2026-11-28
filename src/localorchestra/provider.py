@@ -8,8 +8,7 @@ import re
 import shlex
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
 
 from localorchestra.config import ProviderConfig, WorkerNodeConfig
 from localorchestra.models import SessionMount
@@ -366,7 +365,7 @@ def _parse_reset_at(text: str) -> datetime | None:
     if match:
         try:
             dt = datetime.fromisoformat(match.group(0).replace("Z", "+00:00"))
-            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
         except ValueError:
             pass
     rel_match = _REL_RESET_RE.search(text)
@@ -374,5 +373,5 @@ def _parse_reset_at(text: str) -> datetime | None:
         hours = int(rel_match.group("h") or 0)
         minutes = int(rel_match.group("m") or 0)
         seconds = int(rel_match.group("s") or 0)
-        return datetime.now(timezone.utc) + timedelta(hours=hours, minutes=minutes, seconds=seconds)
+        return datetime.now(UTC) + timedelta(hours=hours, minutes=minutes, seconds=seconds)
     return None

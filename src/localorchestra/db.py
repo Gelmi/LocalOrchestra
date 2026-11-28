@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from localorchestra.models import PrLifecycle, PrStage, Run, RunStatus, TaskType, Ticket
@@ -324,7 +324,7 @@ class Database:
             rows = self._conn.execute(
                 "SELECT provider, until, reason FROM provider_cooldowns"
             ).fetchall()
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             active: dict[str, tuple[datetime, str]] = {}
             expired: list[str] = []
             for row in rows:
@@ -469,7 +469,7 @@ class Database:
 
 
 def _now_str() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _dt_str(dt: datetime | None) -> str | None:

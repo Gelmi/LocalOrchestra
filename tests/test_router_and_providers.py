@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from localorchestra.config import (
@@ -46,12 +46,12 @@ def test_all_four_provider_adapters_normalize_commands_json_and_rate_limits() ->
         limited = adapter.parse_result(1, "", "HTTP 429: quota exceeded, retry after 2026-12-01T00:00:00Z")
         assert limited.success is False
         assert limited.rate_limited is True
-        assert limited.reset_at == datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+        assert limited.reset_at == datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
 
         rel_limited = adapter.parse_result(3, "", "RESOURCE_EXHAUSTED (code 429): Resets in 14m20s.")
         assert rel_limited.rate_limited is True
         assert rel_limited.reset_at is not None
-        delta_s = (rel_limited.reset_at - datetime.now(timezone.utc)).total_seconds()
+        delta_s = (rel_limited.reset_at - datetime.now(UTC)).total_seconds()
         assert 850 <= delta_s <= 865
 
         # Even if a CLI exits 0 with a JSON error / rate-limit and no summary.json, detect it
@@ -205,7 +205,7 @@ def test_provider_label_override_forces_provider_and_defers_when_cooling() -> No
         runners={"local-lxc": runner},
     )
 
-    db.set_cooldown("codex", datetime.now(timezone.utc) + timedelta(minutes=15), "quota")
+    db.set_cooldown("codex", datetime.now(UTC) + timedelta(minutes=15), "quota")
     assert orch.tick() == []
     assert runner.executions == []
 

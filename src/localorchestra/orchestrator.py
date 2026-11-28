@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from pathlib import Path
-from typing import Callable
 
 from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
 from localorchestra.db import Database
@@ -281,9 +281,9 @@ class Orchestrator:
         def on_success(result: RunnerResult) -> Run | None:
             assert isinstance(result.summary, RunSummary)
             if not target.runner.push_branch(result.repo_dir, result.branch):
-                failed = self._fail_run(
-                    run_id, ticket, f"Failed to push branch {result.branch}", release_claim=True
-                )
+                reason = target.runner.last_push_error
+                err_msg = f"Failed to push branch {result.branch}" + (f": {reason[:300]}" if reason else "")
+                failed = self._fail_run(run_id, ticket, err_msg, release_claim=True)
                 on_failure(failed)
                 return failed
 
@@ -462,10 +462,12 @@ class Orchestrator:
         def on_success(result: RunnerResult) -> Run | None:
             assert isinstance(result.summary, RunSummary)
             if not target.runner.push_branch(result.repo_dir, lifecycle.branch):
-                self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
-                return self._fail_run(
-                    run_id, ticket, f"Failed to push rework branch {lifecycle.branch}", release_claim=False
+                reason = target.runner.last_push_error
+                err_msg = f"Failed to push rework branch {lifecycle.branch}" + (
+                    f": {reason[:300]}" if reason else ""
                 )
+                self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.NEEDS_REWORK)
+                return self._fail_run(run_id, ticket, err_msg, release_claim=False)
 
             self._complete_run(run_id, lifecycle.branch, lifecycle.pr_number, result.summary.model_dump())
             self._record_rework_attempt(project, ticket, lifecycle, attempt, target.provider.name, PrStage.AWAITING_CI)
@@ -635,7 +637,7 @@ class Orchestrator:
                 )
                 if parsed.rate_limited:
                     until = parsed.reset_at or (
-                        datetime.now(timezone.utc)
+                        datetime.now(UTC)
                         + timedelta(seconds=ctx.target.provider_config.cooldown_seconds)
                     )
                     self.db.set_cooldown(ctx.target.provider.name, until, parsed.error or "rate limited")
@@ -662,7 +664,7 @@ class Orchestrator:
         try:
             log_path = Path(self.config.log_dir) / f"{run_id}.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            line = json.dumps({"ts": datetime.now(timezone.utc).isoformat(), **payload})
+            line = json.dumps({"ts": datetime.now(UTC).isoformat(), **payload})
             with log_path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except OSError as exc:

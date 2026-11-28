@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -156,7 +156,7 @@ def create_dashboard_app(
 
     def _providers_context() -> dict:
         cooldowns = db.list_cooldowns()
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         providers: list[dict] = []
         for pc in config.providers:
             cd = cooldowns.get(pc.name)
@@ -294,7 +294,7 @@ def _format_lifecycle(lc) -> dict:
 def _format_run(run: Run) -> dict:
     duration = "-"
     if run.started_at:
-        end = run.finished_at or datetime.now(timezone.utc)
+        end = run.finished_at or datetime.now(UTC)
         secs = max(0, int((end - run.started_at).total_seconds()))
         mins, rem = divmod(secs, 60)
         duration = f"{mins}m {rem:02d}s" if mins else f"{rem}s"

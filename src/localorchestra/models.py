@@ -9,7 +9,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
-class TaskType(str, enum.Enum):
+class TaskType(enum.StrEnum):
     """The kind of work a Run performs."""
 
     IMPLEMENT = "implement"
@@ -17,7 +17,7 @@ class TaskType(str, enum.Enum):
     REWORK = "rework"
 
 
-class RunStatus(str, enum.Enum):
+class RunStatus(enum.StrEnum):
     """Lifecycle state of a Run."""
 
     QUEUED = "queued"
@@ -27,7 +27,7 @@ class RunStatus(str, enum.Enum):
     ABORTED = "aborted"
 
 
-class TicketState(str, enum.Enum):
+class TicketState(enum.StrEnum):
     """Triage label mapped to a canonical state."""
 
     NEEDS_TRIAGE = "needs-triage"
@@ -37,7 +37,7 @@ class TicketState(str, enum.Enum):
     WONTFIX = "wontfix"
 
 
-class CiStatus(str, enum.Enum):
+class CiStatus(enum.StrEnum):
     """Aggregated status of GitHub CI checks for a PR."""
 
     NONE = "none"
@@ -46,7 +46,7 @@ class CiStatus(str, enum.Enum):
     FAILED = "failed"
 
 
-class PrStage(str, enum.Enum):
+class PrStage(enum.StrEnum):
     """Lifecycle stage of an open PR managed by the Orchestrator."""
 
     AWAITING_CI = "awaiting_ci"

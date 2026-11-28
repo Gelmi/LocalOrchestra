@@ -15,3 +15,8 @@ Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at repo root). See `docs/agents/domain.md`.
+
+### Architecture & Operations
+
+- Core modules under `src/localorchestra/`: `orchestrator.py` (lifecycle loop), `frontier.py` (dependency/ETag filtering), `provider.py` (CLI adapters & rate limits), `runner.py` (`LocalTransport`/`SshTransport` & `DockerRunner`), `tracker.py` (`gh` integration), `db.py` (SQLite state), `dashboard.py` (FastAPI + HTMX UI).
+- Review standards live in `CODING_STANDARDS.md`; local & Proxmox LXC setup live in `deploy/README.md`.
