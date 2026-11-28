@@ -248,6 +248,7 @@ def test_push_failure_marks_run_failed_and_releases_claim() -> None:
 
     assert len(runs) == 1
     assert runs[0].status == RunStatus.FAILED
+    assert "fake push failure" in (runs[0].error or "")
     assert tracker.prs == []
     assert db.is_claimed("Gelmi/DemoRepo", 31) is False
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -99,7 +99,7 @@ def test_dashboard_clear_cooldown_makes_provider_immediately_eligible(tmp_path: 
     tracker.add_ticket(
         Ticket(repo="Gelmi/DemoRepo", number=2, title="Blocked by cooldown", labels=[TicketState.READY_FOR_AGENT.value])
     )
-    db.set_cooldown("claude", datetime.now(timezone.utc) + timedelta(minutes=30), "429")
+    db.set_cooldown("claude", datetime.now(UTC) + timedelta(minutes=30), "429")
     assert orch.tick() == []
 
     resp = client.post("/controls/providers/claude/clear-cooldown")

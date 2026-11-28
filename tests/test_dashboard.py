@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -59,7 +59,7 @@ def _make_dashboard_client(tmp_path: Path, *, seed_data: bool = True) -> tuple[T
             ],
         )
         db.try_claim("Gelmi/DemoRepo", 42, "run-active")
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         db.insert_run(
             Run(
                 id="run-12345678",

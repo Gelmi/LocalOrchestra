@@ -11,6 +11,16 @@ Run on the Proxmox LXC and on each external Worker Node:
 docker build -t localorchestra-runner:latest -f deploy/runner/Dockerfile .
 ```
 
+### Headless `agy` (`agy-gemini`) Setup
+`claude`, `codex`, and `opencode` are installed inside `deploy/runner/Dockerfile`. If you also use `agy-gemini`:
+1. Bundle the Linux `agy` binary into `/home/runner/.local/bin/agy` (either via `--build-arg AGY_INSTALL_URL=...` or copying `~/.local/bin/agy` into a local layer).
+2. On Linux desktops, `agy` stores OAuth tokens in the D-Bus keyring. Inside Docker/LXC (no D-Bus), `agy` falls back to file-based token storage under `/home/runner/.gemini`. Generate a dedicated file-based OAuth directory once:
+   ```bash
+   mkdir -p ~/.localorchestra-agy-gemini
+   docker run --rm -it -v ~/.localorchestra-agy-gemini:/home/runner/.gemini localorchestra-runner:latest agy
+   ```
+   Then set `session_dir: ~/.localorchestra-agy-gemini` under the `agy-gemini` provider in `config.yaml`.
+
 ## 3. Install & Configure the Orchestrator
 ```bash
 sudo mkdir -p /opt/localorchestra /etc/localorchestra /var/lib/localorchestra/logs/runs
