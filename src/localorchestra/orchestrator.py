@@ -140,14 +140,12 @@ class Orchestrator:
         self.db.reset_failed_runs(repo, ticket_number)
         self._release_ticket_claim(repo, ticket_number)
         lifecycle = self.db.get_pr_lifecycle(repo, ticket_number)
-        if lifecycle is not None:
+        if lifecycle is not None and lifecycle.stage != PrStage.COMPLETED:
             if lifecycle.stage == PrStage.READY_FOR_HUMAN:
                 lifecycle.stage = PrStage.NEEDS_REWORK
-                lifecycle.rework_count = 0
-                lifecycle.tried_providers = []
-                self.db.upsert_pr_lifecycle(lifecycle)
-            elif lifecycle.stage != PrStage.COMPLETED:
-                self.db.delete_pr_lifecycle(repo, ticket_number)
+            lifecycle.rework_count = 0
+            lifecycle.tried_providers = []
+            self.db.upsert_pr_lifecycle(lifecycle)
 
         ticket = self.tracker.get_ticket(repo, ticket_number)
         if ticket is not None and TicketState.READY_FOR_HUMAN.value in ticket.labels:
@@ -283,9 +281,11 @@ class Orchestrator:
         def on_success(result: RunnerResult) -> Run | None:
             assert isinstance(result.summary, RunSummary)
             if not target.runner.push_branch(result.repo_dir, result.branch):
-                return self._fail_run(
+                failed = self._fail_run(
                     run_id, ticket, f"Failed to push branch {result.branch}", release_claim=True
                 )
+                on_failure(failed)
+                return failed
 
             pr_number = self.tracker.create_draft_pr(
                 project.repo,

@@ -294,6 +294,58 @@ def test_requeue_pre_pr_escalated_ticket_resets_failure_budget(tmp_path: Path) -
     db.close()
 
 
+def test_requeue_awaiting_review_pr_preserves_lifecycle_and_dispatches_review() -> None:
+    db = Database(":memory:")
+    tracker = FakeTracker()
+    tracker.add_ticket(
+        Ticket(
+            repo="Gelmi/DemoRepo",
+            number=7,
+            title="PR already open in review",
+            labels=[TicketState.READY_FOR_AGENT.value],
+        )
+    )
+    db.upsert_pr_lifecycle(
+        PrLifecycle(
+            repo="Gelmi/DemoRepo",
+            ticket_number=7,
+            pr_number=77,
+            branch="orch/7-existing-pr",
+            implement_provider="claude",
+            tried_providers=["claude"],
+            stage=PrStage.AWAITING_REVIEW,
+            rework_count=1,
+        )
+    )
+    config = OrchestratorConfig(
+        projects=[ProjectConfig(repo="Gelmi/DemoRepo")],
+        providers=[ProviderConfig(name="claude", cli_command="claude")],
+        worker_nodes=[WorkerNodeConfig(name="local-lxc")],
+    )
+    runner = FakeRunner(succeed=True)
+    orch = Orchestrator(
+        config=config,
+        db=db,
+        tracker=tracker,
+        providers={"claude": FakeProvider("claude")},
+        runners={"local-lxc": runner},
+    )
+
+    assert orch.requeue_ticket("Gelmi/DemoRepo", 7) is True
+    lifecycle = db.get_pr_lifecycle("Gelmi/DemoRepo", 7)
+    assert lifecycle is not None
+    assert lifecycle.pr_number == 77
+    assert lifecycle.stage == PrStage.AWAITING_REVIEW
+    assert lifecycle.rework_count == 0
+    assert lifecycle.tried_providers == []
+
+    runs = orch.tick()
+    assert len(runs) == 1
+    assert runs[0].task == TaskType.REVIEW
+    assert runs[0].pr_number == 77
+    db.close()
+
+
 def test_runner_dockerfile_and_lxc_systemd_packaging_present_and_valid(tmp_path: Path) -> None:
     dockerfile = (_REPO_ROOT / "deploy" / "runner" / "Dockerfile").read_text(encoding="utf-8")
     assert "USER runner" in dockerfile
