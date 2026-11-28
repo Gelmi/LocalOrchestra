@@ -91,6 +91,8 @@ class OrchestratorConfig(BaseModel):
     """Top-level configuration."""
 
     poll_interval_seconds: int = 60
+    quota_poll_interval_seconds: int = 300
+    quota_probe_timeout_seconds: int = 30
     max_concurrent_runs: int = 4
     implement_timeout_seconds: int = 1800
     review_timeout_seconds: int = 600

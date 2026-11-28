@@ -1,9 +1,33 @@
-<div id="controls-bar" style="display:flex; align-items:center; gap:0.75rem;">
+<div id="controls-bar" class="md-controls-bar">
   {% if paused %}
-    <span class="badge warn">PAUSED</span>
-    <button class="btn" hx-post="/controls/pause" hx-target="#controls-bar" hx-swap="outerHTML">Resume Queue</button>
+    <span class="md-chip md-chip--warn">
+      <span class="material-symbols-outlined" aria-hidden="true">pause_circle</span>
+      PAUSED
+    </span>
+    <button
+      type="button"
+      class="md-btn md-btn--filled"
+      hx-post="/controls/pause"
+      hx-target="#controls-bar"
+      hx-swap="outerHTML"
+    >
+      <span class="material-symbols-outlined" aria-hidden="true">play_arrow</span>
+      Resume Queue
+    </button>
   {% else %}
-    <span class="badge ok">RUNNING</span>
-    <button class="btn btn-warn" hx-post="/controls/pause" hx-target="#controls-bar" hx-swap="outerHTML">Pause Queue</button>
+    <span class="md-chip md-chip--ok">
+      <span class="material-symbols-outlined" aria-hidden="true">check_circle</span>
+      RUNNING
+    </span>
+    <button
+      type="button"
+      class="md-btn md-btn--warn"
+      hx-post="/controls/pause"
+      hx-target="#controls-bar"
+      hx-swap="outerHTML"
+    >
+      <span class="material-symbols-outlined" aria-hidden="true">pause</span>
+      Pause Queue
+    </button>
   {% endif %}
 </div>

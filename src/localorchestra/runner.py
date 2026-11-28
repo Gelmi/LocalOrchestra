@@ -194,6 +194,16 @@ class RunnerResult:
     returncode: int = 0
 
 
+@dataclass
+class ProbeResult:
+    """Outcome of a lightweight ephemeral Provider probe execution."""
+
+    returncode: int
+    stdout: str = ""
+    stderr: str = ""
+    error: str = ""
+
+
 class Runner(ABC):
     """Manages disposable Runner containers on a Worker Node."""
 
@@ -258,6 +268,24 @@ class Runner(ABC):
     @abstractmethod
     def cleanup_orphaned_containers(self, stale_run_ids: set[str] | None = None) -> list[str]:
         """Remove orphaned containers tagged with `orchestrator-run-id`. Returns removed IDs."""
+
+    def run_probe(
+        self,
+        *,
+        probe_id: str,
+        cmd: list[str],
+        provider_env: dict[str, str],
+        docker_image: str,
+        timeout_seconds: int = 30,
+        session_mount: SessionMount | None = None,
+        stdin_data: str | None = None,
+    ) -> ProbeResult:
+        """Run a short-lived ephemeral probe container on the Worker Node."""
+        return ProbeResult(returncode=1, error="Probe execution not supported by this Runner")
+
+    def read_node_file(self, path: str) -> str | None:
+        """Read a small text file from the Worker Node (expanding leading ~/)."""
+        return None
 
 
 class DockerRunner(Runner):
@@ -523,6 +551,99 @@ class DockerRunner(Runner):
         if workdir:
             self._transport.exec(["rm", "-rf", workdir], timeout=30)
 
+    def read_node_file(self, path: str) -> str | None:
+        if not path:
+            return None
+        path_expr = (
+            '"$HOME"/' + shlex.quote(path[2:])
+            if path.startswith("~/")
+            else shlex.quote(path)
+        )
+        try:
+            res = self._transport.exec(["sh", "-lc", f"cat {path_expr}"], timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return res.stdout if res.returncode == 0 else None
+
+    def run_probe(
+        self,
+        *,
+        probe_id: str,
+        cmd: list[str],
+        provider_env: dict[str, str],
+        docker_image: str,
+        timeout_seconds: int = 30,
+        session_mount: SessionMount | None = None,
+        stdin_data: str | None = None,
+    ) -> ProbeResult:
+        workdir_res = self._transport.exec(["mktemp", "-d", "-t", f"orch-probe-{probe_id[:8]}-XXXX"])
+        if workdir_res.returncode != 0:
+            return ProbeResult(returncode=1, error=f"Failed to create probe temp dir: {workdir_res.stderr}")
+        workdir = workdir_res.stdout.strip()
+        container_name = f"orch-probe-{probe_id}"
+        try:
+            # ADR-0004: Strip any GitHub tokens from container environment
+            safe_env = {
+                k: v
+                for k, v in provider_env.items()
+                if k not in ("GH_TOKEN", "GITHUB_TOKEN")
+            }
+            env_file = f"{workdir}/provider.env"
+            env_lines = "\n".join(f"{k}={v}" for k, v in safe_env.items())
+            self._transport.write_file(env_file, env_lines + ("\n" if env_lines else ""))
+
+            volume_flags: list[str] = []
+            if session_mount:
+                snapshot_dir = f"{workdir}/session"
+                node_dir_expr = (
+                    '"$HOME"/' + shlex.quote(session_mount.node_dir[2:])
+                    if session_mount.node_dir.startswith("~/")
+                    else shlex.quote(session_mount.node_dir)
+                )
+                cp_res = self._transport.exec(
+                    ["sh", "-lc", f"cp -a {node_dir_expr} {shlex.quote(snapshot_dir)}"],
+                    timeout=20,
+                )
+                if cp_res.returncode != 0:
+                    return ProbeResult(
+                        returncode=1,
+                        error=f"Failed to snapshot session dir: {cp_res.stderr.strip() or 'copy failed'}",
+                    )
+                volume_flags.extend(["-v", f"{snapshot_dir}:{session_mount.container_dir}"])
+
+            if stdin_data is not None:
+                stdin_file = f"{workdir}/probe_stdin.txt"
+                self._transport.write_file(stdin_file, stdin_data)
+                volume_flags.extend(["-v", f"{stdin_file}:/run/probe_stdin.txt:ro"])
+
+            docker_cmd = [
+                "docker", "run", "--rm",
+                "--name", container_name,
+                "--env-file", env_file,
+                *volume_flags,
+                docker_image,
+                *cmd,
+            ]
+            try:
+                res = self._transport.exec(docker_cmd, timeout=timeout_seconds)
+            except subprocess.TimeoutExpired:
+                try:
+                    self._transport.exec(["docker", "rm", "-f", container_name], timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                return ProbeResult(returncode=-1, error=f"Probe timed out after {timeout_seconds}s")
+            except (OSError, subprocess.SubprocessError) as exc:
+                return ProbeResult(returncode=1, error=str(exc))
+
+            return ProbeResult(
+                returncode=res.returncode,
+                stdout=res.stdout,
+                stderr=res.stderr,
+                error="" if res.returncode == 0 else (res.stderr.strip() or f"exit code {res.returncode}"),
+            )
+        finally:
+            self.cleanup_workdir(workdir)
+
     def cleanup_orphaned_containers(self, stale_run_ids: set[str] | None = None) -> list[str]:
         if stale_run_ids is not None and not stale_run_ids:
             return []
@@ -636,6 +757,10 @@ class FakeRunner(Runner):
             reachable=True, free_ram_mb=8192, load_avg_1m=0.5, active_containers=0
         )
         self.executions: list[dict] = []
+        self.probes: list[dict] = []
+        self.probe_results: dict[str, ProbeResult] = {}
+        self.default_probe_result: ProbeResult = ProbeResult(returncode=0, stdout="", stderr="")
+        self.node_files: dict[str, str] = {}
         self.pushed_branches: list[tuple[str, str]] = []
         self.cleaned_workdirs: list[str] = []
         self.orphaned_containers: set[str] = set()
@@ -755,3 +880,35 @@ class FakeRunner(Runner):
             self.orphaned_containers.discard(run_id)
             self.cleaned_orphans.append(run_id)
         return removed
+
+    def run_probe(
+        self,
+        *,
+        probe_id: str,
+        cmd: list[str],
+        provider_env: dict[str, str],
+        docker_image: str,
+        timeout_seconds: int = 30,
+        session_mount: SessionMount | None = None,
+        stdin_data: str | None = None,
+    ) -> ProbeResult:
+        safe_env = {k: v for k, v in provider_env.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+        self.probes.append(
+            {
+                "probe_id": probe_id,
+                "cmd": cmd,
+                "provider_env": safe_env,
+                "docker_image": docker_image,
+                "timeout_seconds": timeout_seconds,
+                "session_mount": session_mount,
+                "stdin_data": stdin_data,
+            }
+        )
+        cmd_str = " ".join(cmd)
+        for key, res in self.probe_results.items():
+            if key in cmd_str:
+                return res
+        return self.default_probe_result
+
+    def read_node_file(self, path: str) -> str | None:
+        return self.node_files.get(path)

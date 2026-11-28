@@ -1,2 +1,12 @@
-<p>Status: <strong>{{ run.status }}</strong> | Duration: {{ run.duration }}{% if run.error %} | Error: {{ run.error }}{% endif %}</p>
-<pre>{{ log_text }}</pre>
+<div class="md-meta-chips">
+  <span class="md-chip {% if run.status == 'succeeded' %}md-chip--ok{% elif run.is_active %}md-chip--info{% else %}md-chip--err{% endif %}">
+    {{ run.status }}
+  </span>
+  <span class="md-chip md-chip--neutral md-mono">Duration: {{ run.duration }}</span>
+  <span class="md-chip md-chip--neutral">Provider: {{ run.provider }}</span>
+  <span class="md-chip md-chip--neutral">Worker Node: {{ run.worker_node }}</span>
+  {% if run.pr_url %}
+    <a class="md-chip md-chip--info" href="{{ run.pr_url }}" target="_blank" rel="noopener">PR #{{ run.pr_number }}</a>
+  {% endif %}
+</div>
+<pre class="md-log-surface">{{ log_text }}</pre>

@@ -1,9 +1,26 @@
 {% extends "_base.html" %}
 {% block title %}Run {{ run.short_id }} Log — LocalOrchestra{% endblock %}
+{% block app_bar_leading %}
+  <a href="/" class="md-icon-btn" aria-label="Back to Dashboard" title="Back to Dashboard">
+    <span class="material-symbols-outlined" aria-hidden="true">arrow_back</span>
+  </a>
+{% endblock %}
+{% block app_bar_title %}Run {{ run.short_id }}{% endblock %}
+{% block app_bar_subtitle %}{{ run.repo }}#{{ run.ticket_number }} &mdash; {{ run.task }} via {{ run.provider }}{% endblock %}
 {% block body %}
-  <p><a href="/">&larr; Back to Dashboard</a></p>
-  <h1>Run {{ run.short_id }} ({{ run.repo }}#{{ run.ticket_number }} &mdash; {{ run.task }} via {{ run.provider }})</h1>
-  <div id="log-container" hx-get="/partials/runs/{{ run.id }}/log" hx-trigger="{{ 'every 2s' if run.is_active else 'none' }}" hx-swap="innerHTML">
-    {% include "_log_body.html" %}
-  </div>
+  <section class="md-card">
+    <div class="md-card__header">
+      <div class="md-card__title-wrap">
+        <span class="material-symbols-outlined md-card__icon" aria-hidden="true">terminal</span>
+        <h2 class="md-card__title">Run Log</h2>
+      </div>
+      <a href="/" class="md-btn md-btn--outlined md-btn--sm">
+        <span class="material-symbols-outlined" aria-hidden="true">arrow_back</span>
+        Back to Dashboard
+      </a>
+    </div>
+    <div id="log-container" hx-get="/partials/runs/{{ run.id }}/log" hx-trigger="{{ 'every 2s' if run.is_active else 'none' }}" hx-swap="innerHTML">
+      {% include "_log_body.html" %}
+    </div>
+  </section>
 {% endblock %}

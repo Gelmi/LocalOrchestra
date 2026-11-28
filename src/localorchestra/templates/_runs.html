@@ -1,40 +1,69 @@
-<h2>Run History</h2>
+<div class="md-card__header">
+  <div class="md-card__title-wrap">
+    <span class="material-symbols-outlined md-card__icon" aria-hidden="true">history</span>
+    <h2 class="md-card__title">Run History</h2>
+  </div>
+</div>
 {% if runs %}
-<table>
-  <thead>
-    <tr><th>Run</th><th>Ticket</th><th>Task</th><th>Provider</th><th>Worker Node</th><th>Duration</th><th>Status</th><th>PR</th><th>Logs</th><th>Action</th></tr>
-  </thead>
-  <tbody>
-  {% for run in runs %}
-    <tr>
-      <td>{{ run.short_id }}</td>
-      <td><a href="{{ run.issue_url }}" target="_blank">{{ run.repo }}#{{ run.ticket_number }}</a></td>
-      <td>{{ run.task }}</td>
-      <td>{{ run.provider }}</td>
-      <td>{{ run.worker_node }}</td>
-      <td>{{ run.duration }}</td>
-      <td>
-        {% if run.status == "succeeded" %}
-          <span class="badge ok">{{ run.status }}</span>
-        {% elif run.status == "running" or run.status == "queued" %}
-          <span class="badge info">{{ run.status }}</span>
-        {% else %}
-          <span class="badge err">{{ run.status }}</span>
-        {% endif %}
-      </td>
-      <td>{% if run.pr_url %}<a href="{{ run.pr_url }}" target="_blank">#{{ run.pr_number }}</a>{% else %}-{% endif %}</td>
-      <td><a href="/runs/{{ run.id }}/log">view</a></td>
-      <td>
-        {% if run.is_active %}
-          <button class="btn btn-danger" hx-post="/controls/runs/{{ run.id }}/cancel" hx-target="#runs-panel" hx-swap="innerHTML">Cancel</button>
-        {% else %}
-          -
-        {% endif %}
-      </td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<div class="md-table-wrap">
+  <table class="md-table">
+    <thead>
+      <tr>
+        <th>Run</th>
+        <th>Ticket</th>
+        <th>Task</th>
+        <th>Provider</th>
+        <th>Worker Node</th>
+        <th>Duration</th>
+        <th>Status</th>
+        <th>PR</th>
+        <th>Logs</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+    {% for run in runs %}
+      <tr>
+        <td class="md-mono">{{ run.short_id }}</td>
+        <td class="md-mono"><a href="{{ run.issue_url }}" target="_blank" rel="noopener">{{ run.repo }}#{{ run.ticket_number }}</a></td>
+        <td><span class="md-chip md-chip--neutral">{{ run.task }}</span></td>
+        <td>{{ run.provider }}</td>
+        <td>{{ run.worker_node }}</td>
+        <td class="md-mono">{{ run.duration }}</td>
+        <td>
+          {% if run.status == "succeeded" %}
+            <span class="md-chip md-chip--ok">{{ run.status }}</span>
+          {% elif run.status == "running" or run.status == "queued" %}
+            <span class="md-chip md-chip--info">{{ run.status }}</span>
+          {% else %}
+            <span class="md-chip md-chip--err">{{ run.status }}</span>
+          {% endif %}
+        </td>
+        <td class="md-mono">{% if run.pr_url %}<a href="{{ run.pr_url }}" target="_blank" rel="noopener">#{{ run.pr_number }}</a>{% else %}-{% endif %}</td>
+        <td><a href="/runs/{{ run.id }}/log">view</a></td>
+        <td>
+          {% if run.is_active %}
+            <button
+              type="button"
+              class="md-btn md-btn--danger md-btn--sm"
+              hx-post="/controls/runs/{{ run.id }}/cancel"
+              hx-target="#runs-panel"
+              hx-swap="innerHTML"
+            >
+              Cancel
+            </button>
+          {% else %}
+            <span class="md-muted">-</span>
+          {% endif %}
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% else %}
-<p class="muted">No Runs recorded yet.</p>
+<div class="md-empty-state">
+  <span class="material-symbols-outlined" aria-hidden="true">history</span>
+  <p>No Runs recorded yet.</p>
+</div>
 {% endif %}

@@ -95,6 +95,37 @@ class SessionMount(BaseModel):
     container_dir: str
 
 
+class QuotaBucket(BaseModel):
+    """Single rate-limit window reading inside a Provider Quota Snapshot."""
+
+    id: str
+    name: str
+    window: str = ""
+    remaining_fraction: float
+    reset_time: datetime | None = None
+    description: str = ""
+
+
+class QuotaGroup(BaseModel):
+    """Logical model group inside a Provider Quota Snapshot."""
+
+    name: str
+    buckets: list[QuotaBucket] = Field(default_factory=list)
+
+
+class QuotaSnapshot(BaseModel):
+    """Point-in-time reading of a Provider's remaining subscription allowance."""
+
+    provider: str
+    fetched_at: datetime
+    groups: list[QuotaGroup] = Field(default_factory=list)
+    unavailable_reason: str | None = None
+
+    @property
+    def available(self) -> bool:
+        return self.unavailable_reason is None and bool(self.groups)
+
+
 class NodeTelemetry(BaseModel):
     """Live health snapshot from a Worker Node."""
 

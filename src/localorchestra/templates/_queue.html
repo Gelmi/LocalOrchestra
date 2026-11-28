@@ -1,115 +1,148 @@
-<h2>Frontier &amp; Queue</h2>
+<div class="md-card__header">
+  <div class="md-card__title-wrap">
+    <span class="material-symbols-outlined md-card__icon" aria-hidden="true">view_kanban</span>
+    <h2 class="md-card__title">Frontier &amp; Queue</h2>
+  </div>
+</div>
 
 {% if review_ready_prs %}
-<h3>Review-Ready PRs</h3>
-<table>
-  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Implementer</th></tr></thead>
-  <tbody>
-  {% for lc in review_ready_prs %}
-    <tr>
-      <td><a href="{{ lc.issue_url }}" target="_blank">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
-      <td><a href="{{ lc.pr_url }}" target="_blank">PR #{{ lc.pr_number }}</a></td>
-      <td><span class="badge ok">review-ready</span></td>
-      <td>{{ lc.implement_provider }}</td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<h3 class="md-section-title">
+  <span class="material-symbols-outlined" aria-hidden="true">task_alt</span>
+  Review-Ready PRs
+</h3>
+<div class="md-table-wrap">
+  <table class="md-table">
+    <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Implementer</th></tr></thead>
+    <tbody>
+    {% for lc in review_ready_prs %}
+      <tr>
+        <td class="md-mono"><a href="{{ lc.issue_url }}" target="_blank" rel="noopener">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
+        <td class="md-mono"><a href="{{ lc.pr_url }}" target="_blank" rel="noopener">PR #{{ lc.pr_number }}</a></td>
+        <td><span class="md-chip md-chip--ok">review-ready</span></td>
+        <td>{{ lc.implement_provider }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endif %}
 
 {% if ready_for_human %}
-<h3>Ready for Human</h3>
-<table>
-  <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th><th>Action</th></tr></thead>
-  <tbody>
-  {% for item in ready_for_human %}
-    <tr>
-      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.ticket_number }}</a></td>
-      <td>{% if item.pr_url %}<a href="{{ item.pr_url }}" target="_blank">PR #{{ item.pr_number }}</a>{% else %}-{% endif %}</td>
-      <td><span class="badge err">ready-for-human</span></td>
-      <td>{{ item.rework_count }}</td>
-      <td>
-        <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
-          <input type="hidden" name="repo" value="{{ item.repo }}">
-          <input type="hidden" name="ticket_number" value="{{ item.ticket_number }}">
-          <button class="btn" type="submit">Requeue</button>
-        </form>
-      </td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<h3 class="md-section-title">
+  <span class="material-symbols-outlined" aria-hidden="true">person_alert</span>
+  Ready for Human
+</h3>
+<div class="md-table-wrap">
+  <table class="md-table">
+    <thead><tr><th>Ticket</th><th>PR</th><th>Stage</th><th>Rework</th><th>Action</th></tr></thead>
+    <tbody>
+    {% for item in ready_for_human %}
+      <tr>
+        <td class="md-mono"><a href="{{ item.issue_url }}" target="_blank" rel="noopener">{{ item.repo }}#{{ item.ticket_number }}</a></td>
+        <td class="md-mono">{% if item.pr_url %}<a href="{{ item.pr_url }}" target="_blank" rel="noopener">PR #{{ item.pr_number }}</a>{% else %}-{% endif %}</td>
+        <td><span class="md-chip md-chip--err">ready-for-human</span></td>
+        <td class="md-mono">{{ item.rework_count }}</td>
+        <td>
+          <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
+            <input type="hidden" name="repo" value="{{ item.repo }}">
+            <input type="hidden" name="ticket_number" value="{{ item.ticket_number }}">
+            <button class="md-btn md-btn--tonal md-btn--sm" type="submit">Requeue</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endif %}
 
 {% if active_tickets or in_progress_prs %}
-<h3>Active</h3>
-<table>
-  <thead><tr><th>Ticket</th><th>Details</th><th>State</th><th>Action</th></tr></thead>
-  <tbody>
-  {% for item in active_tickets %}
-    <tr>
-      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
-      <td>{{ item.title }}</td>
-      <td><span class="badge info">active</span></td>
-      <td>
-        <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
-          <input type="hidden" name="repo" value="{{ item.repo }}">
-          <input type="hidden" name="ticket_number" value="{{ item.number }}">
-          <button class="btn" type="submit">Requeue</button>
-        </form>
-      </td>
-    </tr>
-  {% endfor %}
-  {% for lc in in_progress_prs %}
-    <tr>
-      <td><a href="{{ lc.issue_url }}" target="_blank">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
-      <td><a href="{{ lc.pr_url }}" target="_blank">PR #{{ lc.pr_number }}</a> (rework {{ lc.rework_count }})</td>
-      <td><span class="badge info">{{ lc.stage }}</span></td>
-      <td>
-        <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
-          <input type="hidden" name="repo" value="{{ lc.repo }}">
-          <input type="hidden" name="ticket_number" value="{{ lc.ticket_number }}">
-          <button class="btn" type="submit">Requeue</button>
-        </form>
-      </td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<h3 class="md-section-title">
+  <span class="material-symbols-outlined" aria-hidden="true">pending</span>
+  Active
+</h3>
+<div class="md-table-wrap">
+  <table class="md-table">
+    <thead><tr><th>Ticket</th><th>Details</th><th>State</th><th>Action</th></tr></thead>
+    <tbody>
+    {% for item in active_tickets %}
+      <tr>
+        <td class="md-mono"><a href="{{ item.issue_url }}" target="_blank" rel="noopener">{{ item.repo }}#{{ item.number }}</a></td>
+        <td>{{ item.title }}</td>
+        <td><span class="md-chip md-chip--info">active</span></td>
+        <td>
+          <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
+            <input type="hidden" name="repo" value="{{ item.repo }}">
+            <input type="hidden" name="ticket_number" value="{{ item.number }}">
+            <button class="md-btn md-btn--tonal md-btn--sm" type="submit">Requeue</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    {% for lc in in_progress_prs %}
+      <tr>
+        <td class="md-mono"><a href="{{ lc.issue_url }}" target="_blank" rel="noopener">{{ lc.repo }}#{{ lc.ticket_number }}</a></td>
+        <td><a href="{{ lc.pr_url }}" target="_blank" rel="noopener">PR #{{ lc.pr_number }}</a> (rework {{ lc.rework_count }})</td>
+        <td><span class="md-chip md-chip--info">{{ lc.stage }}</span></td>
+        <td>
+          <form hx-post="/controls/tickets/requeue" hx-target="#queue-panel" hx-swap="innerHTML" style="display:inline;">
+            <input type="hidden" name="repo" value="{{ lc.repo }}">
+            <input type="hidden" name="ticket_number" value="{{ lc.ticket_number }}">
+            <button class="md-btn md-btn--tonal md-btn--sm" type="submit">Requeue</button>
+          </form>
+        </td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endif %}
 
 {% if eligible %}
-<h3>Eligible (Frontier)</h3>
-<table>
-  <thead><tr><th>Ticket</th><th>Title</th><th>State</th></tr></thead>
-  <tbody>
-  {% for item in eligible %}
-    <tr>
-      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
-      <td>{{ item.title }}</td>
-      <td><span class="badge ok">eligible</span></td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<h3 class="md-section-title">
+  <span class="material-symbols-outlined" aria-hidden="true">bolt</span>
+  Eligible (Frontier)
+</h3>
+<div class="md-table-wrap">
+  <table class="md-table">
+    <thead><tr><th>Ticket</th><th>Title</th><th>State</th></tr></thead>
+    <tbody>
+    {% for item in eligible %}
+      <tr>
+        <td class="md-mono"><a href="{{ item.issue_url }}" target="_blank" rel="noopener">{{ item.repo }}#{{ item.number }}</a></td>
+        <td>{{ item.title }}</td>
+        <td><span class="md-chip md-chip--ok">eligible</span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endif %}
 
 {% if blocked %}
-<h3>Blocked</h3>
-<table>
-  <thead><tr><th>Ticket</th><th>Title</th><th>Open Blockers</th></tr></thead>
-  <tbody>
-  {% for item in blocked %}
-    <tr>
-      <td><a href="{{ item.issue_url }}" target="_blank">{{ item.repo }}#{{ item.number }}</a></td>
-      <td>{{ item.title }}</td>
-      <td><span class="badge warn">{{ item.open_blockers }}</span></td>
-    </tr>
-  {% endfor %}
-  </tbody>
-</table>
+<h3 class="md-section-title">
+  <span class="material-symbols-outlined" aria-hidden="true">lock</span>
+  Blocked
+</h3>
+<div class="md-table-wrap">
+  <table class="md-table">
+    <thead><tr><th>Ticket</th><th>Title</th><th>Open Blockers</th></tr></thead>
+    <tbody>
+    {% for item in blocked %}
+      <tr>
+        <td class="md-mono"><a href="{{ item.issue_url }}" target="_blank" rel="noopener">{{ item.repo }}#{{ item.number }}</a></td>
+        <td>{{ item.title }}</td>
+        <td><span class="md-chip md-chip--warn">{{ item.open_blockers }}</span></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
 {% endif %}
 
 {% if not review_ready_prs and not ready_for_human and not active_tickets and not in_progress_prs and not eligible and not blocked %}
-<p class="muted">No active tickets or PR lifecycles cached yet.</p>
+<div class="md-empty-state">
+  <span class="material-symbols-outlined" aria-hidden="true">inbox</span>
+  <p>No active tickets or PR lifecycles cached yet.</p>
+</div>
 {% endif %}

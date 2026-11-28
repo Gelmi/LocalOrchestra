@@ -1,31 +1,134 @@
-<h2>Providers &amp; Circuit Breaker</h2>
-<table>
-  <thead>
-    <tr><th>Provider</th><th>Model</th><th>Slots</th><th>Circuit Breaker</th><th>Action</th></tr>
-  </thead>
-  <tbody>
+<div class="md-card__header">
+  <div class="md-card__title-wrap">
+    <span class="material-symbols-outlined md-card__icon" aria-hidden="true">model_training</span>
+    <h2 class="md-card__title">Providers &amp; Quotas</h2>
+  </div>
+  <button
+    type="button"
+    class="md-btn md-btn--outlined md-btn--sm"
+    hx-post="/controls/providers/refresh-all-quotas"
+    hx-target="#providers-panel"
+    hx-swap="innerHTML"
+    title="Refresh Quota Snapshots for all enabled Providers"
+  >
+    <span class="material-symbols-outlined md-spin-on-load" aria-hidden="true">refresh</span>
+    Refresh All
+  </button>
+</div>
+{% if providers %}
+<div class="md-provider-list">
   {% for p in providers %}
-    <tr>
-      <td>{{ p.name }}</td>
-      <td>{{ p.model }}</td>
-      <td>{{ p.active_slots }}/{{ p.max_concurrent }}</td>
-      <td>
+  <article class="md-provider-item{% if not p.enabled %} md-provider-item--disabled{% endif %}">
+    <div class="md-provider-item__top">
+      <div class="md-provider-item__identity">
+        <span class="md-provider-item__name">{{ p.name }}</span>
+        <span class="md-chip md-chip--neutral md-mono">{{ p.model }}</span>
+        <span class="md-chip md-chip--neutral md-mono">Slots {{ p.active_slots }}/{{ p.max_concurrent }}</span>
+      </div>
+      <div class="md-provider-item__meta">
         {% if not p.enabled %}
-          <span class="badge warn">disabled</span>
+          <span class="md-chip md-chip--warn">
+            <span class="material-symbols-outlined" aria-hidden="true">block</span>
+            disabled
+          </span>
         {% elif p.cooling %}
-          <span class="badge err">cooling ({{ p.cooldown_remaining }})</span>
+          <span class="md-chip md-chip--err">
+            <span class="material-symbols-outlined" aria-hidden="true">hourglass_top</span>
+            cooling ({{ p.cooldown_remaining }})
+          </span>
         {% else %}
-          <span class="badge ok">available</span>
+          <span class="md-chip md-chip--ok">
+            <span class="material-symbols-outlined" aria-hidden="true">check_circle</span>
+            available
+          </span>
         {% endif %}
-      </td>
-      <td>
-        {% if p.cooling %}
-          <button class="btn" hx-post="/controls/providers/{{ p.name }}/clear-cooldown" hx-target="#providers-panel" hx-swap="innerHTML">Clear</button>
-        {% else %}
-          -
+        <div class="md-provider-item__actions">
+          {% if p.cooling %}
+            <button
+              type="button"
+              class="md-btn md-btn--tonal md-btn--sm"
+              hx-post="/controls/providers/{{ p.name }}/clear-cooldown"
+              hx-target="#providers-panel"
+              hx-swap="innerHTML"
+            >
+              Clear
+            </button>
+          {% endif %}
+          {% if p.enabled %}
+            <button
+              type="button"
+              class="md-icon-btn md-icon-btn--sm"
+              hx-post="/controls/providers/{{ p.name }}/refresh-quota"
+              hx-target="#providers-panel"
+              hx-swap="innerHTML"
+              aria-label="Refresh quota for {{ p.name }}"
+              title="Refresh Quota Snapshot"
+            >
+              <span class="material-symbols-outlined md-spin-on-load" aria-hidden="true">refresh</span>
+            </button>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+
+    {% if p.enabled %}
+    <div class="md-quota-section">
+      {% if p.quota_groups %}
+        {% for grp in p.quota_groups %}
+        <div class="md-quota-group">
+          <div class="md-quota-group__name">{{ grp.name }}</div>
+          <div class="md-quota-buckets">
+            {% for b in grp.buckets %}
+            <div class="md-quota-bucket">
+              <div class="md-quota-bucket__header">
+                <span class="md-quota-bucket__label">{{ b.label }}</span>
+                <span class="md-quota-bucket__pct md-quota-bucket__pct--{{ b.level }}">{{ b.remaining_pct }}% remaining</span>
+              </div>
+              <div
+                class="md-progress"
+                role="progressbar"
+                aria-label="{{ grp.name }} {{ b.label }}"
+                aria-valuenow="{{ b.remaining_pct }}"
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
+                <div class="md-progress__bar md-progress__bar--{{ b.level }}" style="width: {{ b.remaining_pct }}%;"></div>
+              </div>
+              <span class="md-quota-bucket__reset">{{ b.reset_label }}</span>
+            </div>
+            {% endfor %}
+          </div>
+        </div>
+        {% endfor %}
+        {% if p.quota_updated_ago %}
+        <div class="md-quota-footer">
+          <span>Quota Snapshot updated {{ p.quota_updated_ago }}</span>
+        </div>
         {% endif %}
-      </td>
-    </tr>
+      {% elif p.quota_unavailable_reason %}
+        <div class="md-quota-unavailable">
+          <span class="md-chip md-chip--neutral">
+            <span class="material-symbols-outlined" aria-hidden="true">info</span>
+            Unavailable
+          </span>
+          <span>{{ p.quota_unavailable_reason }}</span>
+          {% if p.quota_updated_ago %}
+            <span class="md-muted">&middot; {{ p.quota_updated_ago }}</span>
+          {% endif %}
+        </div>
+      {% else %}
+        <div class="md-quota-unavailable">
+          <span class="md-muted">No Quota Snapshot yet. Click Refresh to probe.</span>
+        </div>
+      {% endif %}
+    </div>
+    {% endif %}
+  </article>
   {% endfor %}
-  </tbody>
-</table>
+</div>
+{% else %}
+<div class="md-empty-state">
+  <span class="material-symbols-outlined" aria-hidden="true">model_training</span>
+  <p>No Providers configured.</p>
+</div>
+{% endif %}

@@ -8,7 +8,16 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
-from localorchestra.models import PrLifecycle, PrStage, Run, RunStatus, TaskType, Ticket
+from localorchestra.models import (
+    PrLifecycle,
+    PrStage,
+    QuotaGroup,
+    QuotaSnapshot,
+    Run,
+    RunStatus,
+    TaskType,
+    Ticket,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -80,6 +89,13 @@ CREATE TABLE IF NOT EXISTS escalated_tickets (
 CREATE TABLE IF NOT EXISTS orchestrator_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS provider_quotas (
+    provider TEXT PRIMARY KEY,
+    fetched_at TEXT NOT NULL,
+    groups_json TEXT NOT NULL DEFAULT '[]',
+    unavailable_reason TEXT
 );
 """
 
@@ -450,6 +466,39 @@ class Database:
             )
             self._conn.commit()
 
+    # -- Provider Quota Snapshots ---------------------------------------------
+
+    def upsert_quota_snapshot(self, snapshot: QuotaSnapshot) -> None:
+        with self._lock:
+            groups_json = json.dumps([g.model_dump(mode="json") for g in snapshot.groups])
+            self._conn.execute(
+                """INSERT OR REPLACE INTO provider_quotas
+                   (provider, fetched_at, groups_json, unavailable_reason)
+                   VALUES (?, ?, ?, ?)""",
+                (
+                    snapshot.provider,
+                    snapshot.fetched_at.isoformat(),
+                    groups_json,
+                    snapshot.unavailable_reason,
+                ),
+            )
+            self._conn.commit()
+
+    def get_quota_snapshot(self, provider: str) -> QuotaSnapshot | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT provider, fetched_at, groups_json, unavailable_reason FROM provider_quotas WHERE provider = ?",
+                (provider,),
+            ).fetchone()
+            return _row_to_quota_snapshot(row) if row else None
+
+    def list_quota_snapshots(self) -> dict[str, QuotaSnapshot]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT provider, fetched_at, groups_json, unavailable_reason FROM provider_quotas"
+            ).fetchall()
+            return {row["provider"]: _row_to_quota_snapshot(row) for row in rows}
+
     # -- Orchestrator global state (pause/resume) -----------------------------
 
     def is_paused(self) -> bool:
@@ -492,3 +541,13 @@ def _row_to_pr_lifecycle(row: sqlite3.Row) -> PrLifecycle:
     d["tried_providers"] = json.loads(d.get("tried_providers") or "[]")
     d.pop("updated_at", None)
     return PrLifecycle.model_validate(d)
+
+
+def _row_to_quota_snapshot(row: sqlite3.Row) -> QuotaSnapshot:
+    groups_raw = json.loads(row["groups_json"] or "[]")
+    return QuotaSnapshot(
+        provider=row["provider"],
+        fetched_at=datetime.fromisoformat(row["fetched_at"]),
+        groups=[QuotaGroup.model_validate(g) for g in groups_raw],
+        unavailable_reason=row["unavailable_reason"],
+    )

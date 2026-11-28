@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
+import threading
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
@@ -19,6 +21,7 @@ from localorchestra.models import (
     CiStatus,
     PrLifecycle,
     PrStage,
+    QuotaSnapshot,
     ReviewVerdict,
     Run,
     RunStatus,
@@ -91,6 +94,12 @@ class Orchestrator:
         self.runners = runners
         self._daemon_pool: ThreadPoolExecutor | None = None
         self._inflight: list[Future[Run | None]] = []
+        self._quota_lock = threading.Lock()
+        self._quota_inflight: set[str] = set()
+        self._quota_stop_event = threading.Event()
+        self._quota_thread: threading.Thread | None = None
+        self._quota_pool: ThreadPoolExecutor | None = None
+        self._shutting_down = False
 
     def recover_on_startup(self) -> list[Run]:
         """Abort stale running/queued Runs, remove matching orphaned containers, and release stuck claims."""
@@ -198,12 +207,151 @@ class Orchestrator:
 
     def shutdown(self) -> None:
         """Wait for any background daemon Runs and close the pool."""
+        self._shutting_down = True
+        self._quota_stop_event.set()
+        if self._quota_thread is not None:
+            self._quota_thread.join(timeout=5)
+            self._quota_thread = None
         for fut in self._inflight:
             fut.result()
         self._inflight.clear()
         if self._daemon_pool is not None:
             self._daemon_pool.shutdown(wait=True)
             self._daemon_pool = None
+        with self._quota_lock:
+            pool = self._quota_pool
+            self._quota_pool = None
+        if pool is not None:
+            pool.shutdown(wait=True)
+
+    # -- Provider Quota Snapshot probing & periodic refresh -------------------
+
+    def start_quota_poller(self) -> None:
+        """Start a non-blocking background thread that refreshes enabled Provider Quota Snapshots."""
+        interval = self.config.quota_poll_interval_seconds
+        if interval <= 0:
+            return
+        with self._quota_lock:
+            if self._quota_thread is not None and self._quota_thread.is_alive():
+                return
+            self._quota_stop_event.clear()
+
+            def _loop() -> None:
+                while not self._quota_stop_event.is_set():
+                    try:
+                        self.refresh_all_provider_quotas()
+                    except Exception as exc:
+                        logger.warning("Background quota refresh failed: %s", exc)
+                    if self._quota_stop_event.wait(interval):
+                        break
+
+            self._quota_thread = threading.Thread(
+                target=_loop,
+                name="localorchestra-quota-poller",
+                daemon=True,
+            )
+            self._quota_thread.start()
+
+    def refresh_provider_quota(self, provider_name: str) -> QuotaSnapshot | None:
+        """Probe and persist a fresh Quota Snapshot for one enabled Provider (deduplicated)."""
+        pc = next((p for p in self.config.providers if p.name == provider_name), None)
+        adapter = self.providers.get(provider_name)
+        if pc is None or adapter is None or not pc.enabled:
+            return None
+
+        with self._quota_lock:
+            if provider_name in self._quota_inflight:
+                try:
+                    return self.db.get_quota_snapshot(provider_name)
+                except sqlite3.ProgrammingError:
+                    return None
+            self._quota_inflight.add(provider_name)
+
+        try:
+            node_config, runner = self._select_probe_node()
+            snapshot = adapter.probe_quota(
+                pc,
+                node_config,
+                runner,
+                docker_image=self.config.universal_docker_image,
+                timeout_seconds=self.config.quota_probe_timeout_seconds,
+            )
+            try:
+                self.db.upsert_quota_snapshot(snapshot)
+            except sqlite3.ProgrammingError:
+                logger.debug("Skipping quota snapshot persist for %s (database closed)", provider_name)
+            return snapshot
+        except Exception as exc:
+            logger.warning("Quota probe failed for Provider %s: %s", provider_name, exc)
+            fallback = QuotaSnapshot(
+                provider=provider_name,
+                fetched_at=datetime.now(UTC),
+                unavailable_reason=f"Quota probe failed: {exc}",
+            )
+            try:
+                self.db.upsert_quota_snapshot(fallback)
+            except sqlite3.ProgrammingError:
+                pass
+            return fallback
+        finally:
+            with self._quota_lock:
+                self._quota_inflight.discard(provider_name)
+
+    def refresh_all_provider_quotas(self) -> dict[str, QuotaSnapshot]:
+        """Probe and persist Quota Snapshots for all enabled Providers concurrently."""
+        enabled_names = [
+            pc.name for pc in self.config.providers if pc.enabled and pc.name in self.providers
+        ]
+        if not enabled_names:
+            return {}
+        if len(enabled_names) == 1:
+            snap = self.refresh_provider_quota(enabled_names[0])
+            return {enabled_names[0]: snap} if snap is not None else {}
+
+        snapshots: dict[str, QuotaSnapshot] = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(enabled_names))) as pool:
+            futs = {pool.submit(self.refresh_provider_quota, name): name for name in enabled_names}
+            for fut in as_completed(futs):
+                name = futs[fut]
+                try:
+                    snap = fut.result()
+                    if snap is not None:
+                        snapshots[name] = snap
+                except Exception as exc:
+                    logger.warning("Quota refresh error for %s: %s", name, exc)
+        return snapshots
+
+    def refresh_provider_quota_async(self, provider_name: str) -> None:
+        """Schedule a non-blocking post-Run Quota Snapshot refresh for a Provider."""
+        with self._quota_lock:
+            if self._shutting_down:
+                return
+            if self._quota_pool is None:
+                self._quota_pool = ThreadPoolExecutor(
+                    max_workers=2, thread_name_prefix="quota-refresh"
+                )
+            pool = self._quota_pool
+        try:
+            pool.submit(self.refresh_provider_quota, provider_name)
+        except RuntimeError:
+            pass
+
+    def _select_probe_node(self) -> tuple[WorkerNodeConfig | None, Runner | None]:
+        """Select highest-priority reachable Worker Node for running a quota probe."""
+        fallback_node: WorkerNodeConfig | None = None
+        for node in sorted(self.config.worker_nodes, key=lambda n: n.priority):
+            if fallback_node is None:
+                fallback_node = node
+            runner = self.runners.get(node.name)
+            if runner is None:
+                continue
+            try:
+                telemetry = runner.get_telemetry()
+            except Exception:
+                continue
+            if telemetry.reachable and telemetry.docker_ready:
+                return node, runner
+        return fallback_node, None
 
     def _prune_finished_futures(self) -> None:
         still_running: list[Future[Run | None]] = []
@@ -571,6 +719,7 @@ class Orchestrator:
             finally:
                 if result and result.workdir:
                     ctx.target.runner.cleanup_workdir(result.workdir)
+                self.refresh_provider_quota_async(ctx.target.provider.name)
 
         return _PreparedRun(run_id=ctx.run_id, execute=execute)
 

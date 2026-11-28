@@ -71,6 +71,9 @@ def run_cli() -> None:
             config.dashboard_port,
         )
 
+    # Start periodic non-blocking Provider Quota Snapshot refresher
+    orchestrator.start_quota_poller()
+
     # Main polling loop (non-blocking dispatch every poll_interval_seconds)
     logging.getLogger().info("LocalOrchestra started. Polling every %ds.", config.poll_interval_seconds)
     try:

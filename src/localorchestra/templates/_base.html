@@ -2,35 +2,74 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}LocalOrchestra Dashboard{% endblock %}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0,0">
+  <link rel="stylesheet" href="/static/material3.css">
+  <script>
+    (function () {
+      try {
+        var stored = localStorage.getItem("localorchestra-theme");
+        var theme = stored || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.dataset.theme = theme;
+      } catch (e) {
+        document.documentElement.dataset.theme = "light";
+      }
+    })();
+  </script>
   <script src="https://unpkg.com/htmx.org@2.0.4"></script>
-  <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 1.5rem; }
-    h1 { margin: 0 0 1rem; font-size: 1.5rem; color: #f8fafc; }
-    h2 { margin: 0 0 0.75rem; font-size: 1.05rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; }
-    h3 { margin: 0.85rem 0 0.35rem; font-size: 0.9rem; color: #cbd5e1; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 1rem; margin-bottom: 1rem; }
-    .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 1rem; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
-    th, td { text-align: left; padding: 0.45rem 0.5rem; border-bottom: 1px solid #334155; }
-    th { color: #94a3b8; font-weight: 600; }
-    a { color: #38bdf8; text-decoration: none; }
-    a:hover { text-decoration: underline; }
-    .badge { display: inline-block; padding: 0.15rem 0.45rem; border-radius: 4px; font-size: 0.78rem; font-weight: 600; }
-    .ok { background: #064e3b; color: #6ee7b7; }
-    .warn { background: #78350f; color: #fcd34d; }
-    .err { background: #7f1d1d; color: #fca5a5; }
-    .info { background: #1e3a8a; color: #93c5fd; }
-    .muted { color: #64748b; }
-    .btn { background: #334155; color: #f8fafc; border: 1px solid #475569; border-radius: 5px; padding: 0.25rem 0.65rem; font-size: 0.8rem; cursor: pointer; }
-    .btn:hover { background: #475569; }
-    .btn-warn { background: #78350f; border-color: #b45309; }
-    .btn-danger { background: #7f1d1d; border-color: #b91c1c; }
-    .header-bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 1rem; }
-    pre { background: #020617; border: 1px solid #334155; border-radius: 6px; padding: 1rem; overflow-x: auto; font-size: 0.85rem; line-height: 1.45; }
-  </style>
 </head>
 <body>
-  {% block body %}{% endblock %}
+  <header class="md-top-app-bar">
+    <div class="md-top-app-bar__leading">
+      {% block app_bar_leading %}
+      <span class="md-top-app-bar__brand-icon" aria-hidden="true">
+        <span class="material-symbols-outlined">hub</span>
+      </span>
+      {% endblock %}
+      <div class="md-top-app-bar__title-group">
+        <h1 class="md-top-app-bar__title">{% block app_bar_title %}LocalOrchestra{% endblock %}</h1>
+        <span class="md-top-app-bar__subtitle">{% block app_bar_subtitle %}Live Observability{% endblock %}</span>
+      </div>
+    </div>
+    <div class="md-top-app-bar__actions">
+      {% block app_bar_actions %}{% endblock %}
+      <button
+        type="button"
+        id="theme-toggle-btn"
+        class="md-icon-btn"
+        onclick="window.toggleLocalOrchestraTheme()"
+        aria-label="Toggle color theme"
+        title="Toggle Light / Dark theme"
+      >
+        <span class="material-symbols-outlined" id="theme-toggle-icon" aria-hidden="true">dark_mode</span>
+      </button>
+    </div>
+  </header>
+  <main class="md-page">
+    {% block body %}{% endblock %}
+  </main>
+  <script>
+    (function () {
+      function syncThemeIcon() {
+        var icon = document.getElementById("theme-toggle-icon");
+        if (!icon) return;
+        var isDark = document.documentElement.dataset.theme === "dark";
+        icon.textContent = isDark ? "light_mode" : "dark_mode";
+      }
+      window.toggleLocalOrchestraTheme = function () {
+        var next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        document.documentElement.dataset.theme = next;
+        try {
+          localStorage.setItem("localorchestra-theme", next);
+        } catch (e) {}
+        syncThemeIcon();
+      };
+      syncThemeIcon();
+    })();
+  </script>
 </body>
 </html>

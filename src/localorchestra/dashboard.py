@@ -11,17 +11,19 @@ from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from localorchestra.config import OrchestratorConfig
 from localorchestra.db import Database
-from localorchestra.models import NodeTelemetry, PrStage, Run, RunStatus
+from localorchestra.models import NodeTelemetry, PrStage, QuotaSnapshot, Run, RunStatus
 from localorchestra.runner import Runner
 
 if TYPE_CHECKING:
     from localorchestra.orchestrator import Orchestrator
 
 _TEMPLATES_DIR = Path(__file__).parent / "templates"
+_STATIC_DIR = Path(__file__).parent / "static"
 _TELEMETRY_TTL_SECONDS = 5.0
 
 
@@ -72,6 +74,7 @@ def create_dashboard_app(
 ) -> FastAPI:
     """Create the FastAPI ASGI application serving the live Web Dashboard and controls."""
     app = FastAPI(title="LocalOrchestra Dashboard")
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     telemetry_cache = _TelemetryCache(runners)
 
@@ -156,6 +159,7 @@ def create_dashboard_app(
 
     def _providers_context() -> dict:
         cooldowns = db.list_cooldowns()
+        quotas = db.list_quota_snapshots()
         now = datetime.now(UTC)
         providers: list[dict] = []
         for pc in config.providers:
@@ -167,6 +171,7 @@ def create_dashboard_app(
                 secs = max(0, int((until - now).total_seconds()))
                 mins, rem_s = divmod(secs, 60)
                 remaining = f"{mins}m {rem_s:02d}s"
+            quota_view = _format_quota_snapshot(quotas.get(pc.name), now=now)
             providers.append(
                 {
                     "name": pc.name,
@@ -177,6 +182,7 @@ def create_dashboard_app(
                     "cooling": cd is not None,
                     "cooldown_remaining": remaining,
                     "cooldown_reason": reason,
+                    **quota_view,
                 }
             )
         return {"providers": providers}
@@ -237,12 +243,26 @@ def create_dashboard_app(
     def partial_run_log(request: Request, run_id: str) -> HTMLResponse:
         return _render_log(request, run_id, "_log_body.html", stop_if_done=True)
 
-    # -- Operational controls (#9) --------------------------------------------
+    # -- Operational controls (#9, #25, #26) ----------------------------------
 
     @app.post("/controls/pause", response_class=HTMLResponse)
     def toggle_pause(request: Request) -> HTMLResponse:
         db.set_paused(not db.is_paused())
         return templates.TemplateResponse(request, "_controls.html", {"request": request, **_controls_context()})
+
+    @app.post("/controls/providers/refresh-all-quotas", response_class=HTMLResponse)
+    def refresh_all_provider_quotas(request: Request) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        orchestrator.refresh_all_provider_quotas()
+        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+
+    @app.post("/controls/providers/{provider_name}/refresh-quota", response_class=HTMLResponse)
+    def refresh_provider_quota(request: Request, provider_name: str) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        orchestrator.refresh_provider_quota(provider_name)
+        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
 
     @app.post("/controls/providers/{provider_name}/clear-cooldown", response_class=HTMLResponse)
     def clear_provider_cooldown(request: Request, provider_name: str) -> HTMLResponse:
@@ -289,6 +309,76 @@ def _format_lifecycle(lc) -> dict:
         "issue_url": _issue_url(lc.repo, lc.ticket_number),
         "pr_url": _pr_url(lc.repo, lc.pr_number),
     }
+
+
+def _format_quota_snapshot(snapshot: QuotaSnapshot | None, *, now: datetime) -> dict:
+    if snapshot is None:
+        return {
+            "quota_groups": [],
+            "quota_unavailable_reason": None,
+            "quota_updated_ago": "",
+        }
+    updated_ago = _format_relative_age(snapshot.fetched_at, now=now)
+    if snapshot.unavailable_reason is not None or not snapshot.groups:
+        return {
+            "quota_groups": [],
+            "quota_unavailable_reason": snapshot.unavailable_reason or "No quota data returned",
+            "quota_updated_ago": updated_ago,
+        }
+
+    formatted_groups: list[dict] = []
+    for grp in snapshot.groups:
+        buckets: list[dict] = []
+        for b in grp.buckets:
+            pct = max(0, min(100, round(b.remaining_fraction * 100)))
+            level = "ok" if pct >= 40 else ("warn" if pct >= 15 else "err")
+            buckets.append(
+                {
+                    "id": b.id,
+                    "label": b.name or b.window or "Quota",
+                    "window": b.window,
+                    "remaining_pct": pct,
+                    "level": level,
+                    "reset_label": _format_reset_countdown(b.reset_time, now=now),
+                }
+            )
+        if buckets:
+            formatted_groups.append({"name": grp.name, "buckets": buckets})
+
+    return {
+        "quota_groups": formatted_groups,
+        "quota_unavailable_reason": None,
+        "quota_updated_ago": updated_ago,
+    }
+
+
+def _format_reset_countdown(reset_time: datetime | None, *, now: datetime) -> str:
+    if reset_time is None:
+        return "Idle (no active window)"
+    delta_secs = int((reset_time - now).total_seconds())
+    if delta_secs <= 0:
+        return "Refreshing soon"
+    days, rem = divmod(delta_secs, 86400)
+    hours, rem = divmod(rem, 3600)
+    mins = rem // 60
+    if days > 0:
+        return f"Resets in {days}d {hours}h"
+    if hours > 0:
+        return f"Resets in {hours}h {mins}m"
+    return f"Resets in {max(1, mins)}m"
+
+
+def _format_relative_age(ts: datetime, *, now: datetime) -> str:
+    secs = max(0, int((now - ts).total_seconds()))
+    if secs < 60:
+        return "just now"
+    mins = secs // 60
+    if mins < 60:
+        return f"{mins}m ago"
+    hours = mins // 60
+    if hours < 24:
+        return f"{hours}h ago"
+    return f"{hours // 24}d ago"
 
 
 def _format_run(run: Run) -> dict:
