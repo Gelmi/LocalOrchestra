@@ -8,13 +8,17 @@ import re
 import shlex
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from localorchestra.config import ProviderConfig, WorkerNodeConfig
 from localorchestra.models import SessionMount
 
 _ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})")
+_REL_RESET_RE = re.compile(
+    r"(?:resets?|retry)\s+in\s+(?:(?P<h>\d+)h)?(?:(?P<m>\d+)m)?(?:(?P<s>\d+)s)?",
+    re.IGNORECASE,
+)
 _RATE_LIMIT_INDICATORS = (
     "rate limit",
     "rate_limit",
@@ -79,6 +83,9 @@ class ProviderAdapter(ABC):
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         """Base CLI arguments before optional --model and prompt substitution."""
 
+    def _format_prompt_arg(self, prompt_path: str) -> str:
+        return f'"$(cat {shlex.quote(prompt_path)})"'
+
     def build_container_command(
         self,
         prompt_path: str = "/run/prompt.txt",
@@ -91,7 +98,7 @@ class ProviderAdapter(ABC):
         model = model_override or self._model
         if model:
             args.extend(["--model", model])
-        return ["sh", "-lc", f"{shlex.join(args)} \"$(cat {shlex.quote(prompt_path)})\""]
+        return ["sh", "-lc", f"{shlex.join(args)} {self._format_prompt_arg(prompt_path)}"]
 
     def build_env(
         self,
@@ -195,11 +202,15 @@ class AgyGeminiAdapter(ProviderAdapter):
         return "/home/runner/.gemini"
 
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
-        args = ["agy", "--print", "--output-format", "json", "--dangerously-skip-permissions"]
+        args = ["agy", "--output-format", "json", "--dangerously-skip-permissions"]
         effort = effort_override or self._effort
         if effort:
             args.extend(["--effort", effort])
         return args
+
+    def _format_prompt_arg(self, prompt_path: str) -> str:
+        # `agy` expects the prompt bound to `--print=...` so following flags aren't swallowed as prompt text.
+        return f'--print="$(cat {shlex.quote(prompt_path)})"'
 
 
 class CodexAdapter(ProviderAdapter):
@@ -352,10 +363,16 @@ def _detect_rate_limit(text: str) -> bool:
 
 def _parse_reset_at(text: str) -> datetime | None:
     match = _ISO_TS_RE.search(text)
-    if not match:
-        return None
-    try:
-        dt = datetime.fromisoformat(match.group(0).replace("Z", "+00:00"))
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+    if match:
+        try:
+            dt = datetime.fromisoformat(match.group(0).replace("Z", "+00:00"))
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    rel_match = _REL_RESET_RE.search(text)
+    if rel_match and any(rel_match.group(k) for k in ("h", "m", "s")):
+        hours = int(rel_match.group("h") or 0)
+        minutes = int(rel_match.group("m") or 0)
+        seconds = int(rel_match.group("s") or 0)
+        return datetime.now(timezone.utc) + timedelta(hours=hours, minutes=minutes, seconds=seconds)
+    return None

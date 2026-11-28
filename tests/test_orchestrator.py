@@ -250,6 +250,14 @@ def test_push_failure_marks_run_failed_and_releases_claim() -> None:
     assert runs[0].status == RunStatus.FAILED
     assert tracker.prs == []
     assert db.is_claimed("Gelmi/DemoRepo", 31) is False
+
+    # Repeated push failures escalate to ready-for-human after max_rework_cycles instead of looping forever
+    orch.tick()
+    orch.tick()
+    ticket = tracker.tickets[("Gelmi/DemoRepo", 31)]
+    assert TicketState.READY_FOR_HUMAN.value in ticket.labels
+    assert TicketState.READY_FOR_AGENT.value not in ticket.labels
+    assert len(db.list_escalated_tickets()) == 1
     db.close()
 
 

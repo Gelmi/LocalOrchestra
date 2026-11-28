@@ -40,11 +40,19 @@ def test_all_four_provider_adapters_normalize_commands_json_and_rate_limits() ->
         cmd_str = " ".join(adapter.build_container_command("/run/prompt.txt"))
         assert expected_bin in cmd_str
         assert "/run/prompt.txt" in cmd_str
+        if isinstance(adapter, AgyGeminiAdapter):
+            assert '--print="$(cat /run/prompt.txt)"' in cmd_str
 
         limited = adapter.parse_result(1, "", "HTTP 429: quota exceeded, retry after 2026-12-01T00:00:00Z")
         assert limited.success is False
         assert limited.rate_limited is True
         assert limited.reset_at == datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+
+        rel_limited = adapter.parse_result(3, "", "RESOURCE_EXHAUSTED (code 429): Resets in 14m20s.")
+        assert rel_limited.rate_limited is True
+        assert rel_limited.reset_at is not None
+        delta_s = (rel_limited.reset_at - datetime.now(timezone.utc)).total_seconds()
+        assert 850 <= delta_s <= 865
 
         # Even if a CLI exits 0 with a JSON error / rate-limit and no summary.json, detect it
         zero_exit_limited = adapter.parse_result(
