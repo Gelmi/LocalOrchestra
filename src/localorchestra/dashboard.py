@@ -197,6 +197,10 @@ def create_dashboard_app(
             status_code=status_code,
         )
 
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     @app.get("/", response_class=HTMLResponse)
     def index(request: Request) -> HTMLResponse:
         ctx = {

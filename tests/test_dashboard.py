@@ -178,3 +178,14 @@ def test_dashboard_empty_state_and_live_log_polling_stop_behavior(tmp_path: Path
     assert client.get("/runs/nonexistent/log").status_code == 404
     assert client.get("/partials/runs/nonexistent/log").status_code == 404
     db.close()
+
+
+def test_health_endpoint_returns_ok_json(tmp_path: Path) -> None:
+    client, db = _make_dashboard_client(tmp_path, seed_data=False)
+    try:
+        resp = client.get("/health")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("application/json")
+        assert resp.json() == {"status": "ok"}
+    finally:
+        db.close()
