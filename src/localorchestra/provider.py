@@ -109,6 +109,10 @@ class ProviderAdapter(ABC):
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         """Base CLI arguments before optional --model and prompt substitution."""
 
+    def login_args(self) -> list[str]:
+        """Hardcoded interactive login command allowlist executed inside a login container (ADR-0005)."""
+        return [self.default_name]
+
     def _format_prompt_arg(self, prompt_path: str) -> str:
         return f'"$(cat {shlex.quote(prompt_path)})"'
 
@@ -147,20 +151,15 @@ class ProviderAdapter(ABC):
                     env[k] = v
         return env
 
-    def resolve_session_mount(
+    def resolve_auth_mount(
         self,
         provider_config: ProviderConfig,
         node_config: WorkerNodeConfig | None = None,
     ) -> SessionMount | None:
-        """Resolve per-Worker-Node or Provider default session-directory mount."""
+        """Resolve canonical Provider Auth mount (explicit session_dir or Worker Node auth_base default)."""
         node_creds = (
             node_config.provider_credentials.get(self.name) if node_config else None
         )
-        session_dir = (
-            node_creds.session_dir if node_creds and node_creds.session_dir else None
-        ) or provider_config.session_dir
-        if not session_dir:
-            return None
         container_dir = (
             (node_creds.container_session_dir if node_creds else None)
             or provider_config.container_session_dir
@@ -168,10 +167,46 @@ class ProviderAdapter(ABC):
         )
         if not container_dir:
             return None
+        session_dir = (
+            (node_creds.session_dir if node_creds and node_creds.session_dir else None)
+            or provider_config.session_dir
+        )
+        if not session_dir and node_config and node_config.auth_base:
+            session_dir = f"{node_config.auth_base.rstrip('/')}/{self.name}"
+        if not session_dir:
+            return None
         return SessionMount(
             node_dir=session_dir,
             container_dir=container_dir,
         )
+
+    def resolve_session_mount(
+        self,
+        provider_config: ProviderConfig,
+        node_config: WorkerNodeConfig | None = None,
+        *,
+        runner: Runner | None = None,
+    ) -> SessionMount | None:
+        """Resolve active Provider Auth mount for Run/probe execution.
+
+        Explicit `session_dir` overrides always mount; managed `auth_base/<provider>`
+        defaults mount only when Provider Auth is present on the target Worker Node.
+        """
+        node_creds = (
+            node_config.provider_credentials.get(self.name) if node_config else None
+        )
+        explicit_dir = (
+            (node_creds.session_dir if node_creds and node_creds.session_dir else None)
+            or provider_config.session_dir
+        )
+        mount = self.resolve_auth_mount(provider_config, node_config)
+        if mount is None:
+            return None
+        if explicit_dir:
+            return mount
+        if runner is not None and runner.has_auth_dir(mount.node_dir):
+            return mount
+        return None
 
     def probe_quota(
         self,
@@ -237,6 +272,9 @@ class ClaudeAdapter(ProviderAdapter):
             "--dangerously-skip-permissions", "--max-turns", "50",
         ]
 
+    def login_args(self) -> list[str]:
+        return ["claude"]
+
     def probe_quota(
         self,
         provider_config: ProviderConfig,
@@ -248,7 +286,7 @@ class ClaudeAdapter(ProviderAdapter):
     ) -> QuotaSnapshot:
         now = datetime.now(UTC)
         env = self.build_env(node_config)
-        session_mount = self.resolve_session_mount(provider_config, node_config)
+        session_mount = self.resolve_session_mount(provider_config, node_config, runner=runner)
 
         token, from_setup_token = _resolve_claude_oauth_token(session_mount, env, runner)
         if not token:
@@ -313,6 +351,9 @@ class AgyGeminiAdapter(ProviderAdapter):
             args.extend(["--effort", effort])
         return args
 
+    def login_args(self) -> list[str]:
+        return ["agy"]
+
     def _format_prompt_arg(self, prompt_path: str) -> str:
         # `agy` expects the prompt bound to `--print=...` so following flags aren't swallowed as prompt text.
         return f'--print="$(cat {shlex.quote(prompt_path)})"'
@@ -333,7 +374,7 @@ class AgyGeminiAdapter(ProviderAdapter):
                 fetched_at=now,
                 unavailable_reason="No reachable Worker Node available for quota probe",
             )
-        session_mount = self.resolve_session_mount(provider_config, node_config)
+        session_mount = self.resolve_session_mount(provider_config, node_config, runner=runner)
         probe_res = runner.run_probe(
             probe_id=f"{self.name}-{uuid.uuid4().hex[:8]}",
             cmd=["agy", "--output-format", "json", "--print=/usage"],
@@ -368,6 +409,9 @@ class CodexAdapter(ProviderAdapter):
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox"]
 
+    def login_args(self) -> list[str]:
+        return ["codex", "login", "--device-auth"]
+
     def probe_quota(
         self,
         provider_config: ProviderConfig,
@@ -378,7 +422,7 @@ class CodexAdapter(ProviderAdapter):
         timeout_seconds: int = 30,
     ) -> QuotaSnapshot:
         now = datetime.now(UTC)
-        session_mount = self.resolve_session_mount(provider_config, node_config)
+        session_mount = self.resolve_session_mount(provider_config, node_config, runner=runner)
         if session_mount is None:
             return QuotaSnapshot(
                 provider=self.name,
@@ -440,6 +484,9 @@ class OpenCodeAdapter(ProviderAdapter):
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["opencode", "run"]
 
+    def login_args(self) -> list[str]:
+        return ["opencode", "auth", "login"]
+
     def probe_quota(
         self,
         provider_config: ProviderConfig,
@@ -451,7 +498,7 @@ class OpenCodeAdapter(ProviderAdapter):
     ) -> QuotaSnapshot:
         now = datetime.now(UTC)
         env = self.build_env(node_config)
-        session_mount = self.resolve_session_mount(provider_config, node_config)
+        session_mount = self.resolve_session_mount(provider_config, node_config, runner=runner)
         api_key = _resolve_opencode_go_key(session_mount, env, runner)
         if not api_key:
             return QuotaSnapshot(
@@ -519,6 +566,9 @@ class FakeProvider(ProviderAdapter):
 
     def base_args(self, *, effort_override: str | None = None) -> list[str]:
         return ["fake-agent"]
+
+    def login_args(self) -> list[str]:
+        return ["fake-agent", "login"]
 
     def build_container_command(
         self,

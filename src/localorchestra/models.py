@@ -91,10 +91,20 @@ class ReviewVerdict(BaseModel):
 
 
 class SessionMount(BaseModel):
-    """Isolated session directory snapshot mounted into a Runner container."""
+    """Isolated Provider Auth directory snapshot mounted into a Runner container."""
 
     node_dir: str
     container_dir: str
+
+
+class ProviderOverride(BaseModel):
+    """Runtime operational override for a Provider persisted in SQLite (ADR-0005)."""
+
+    provider: str
+    enabled: bool = True
+    model: str | None = None
+    effort: str | None = None
+    max_concurrent: int = 1
 
 
 class QuotaBucket(BaseModel):

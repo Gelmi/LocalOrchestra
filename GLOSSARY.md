@@ -39,6 +39,10 @@ _Avoid_: server, host, box, machine
 A configured AI subscription and CLI backend in the pool (Claude, Gemini/Antigravity, Codex, or OpenCode), tracked as a unit of quota, concurrency, and circuit breaking.
 _Avoid_: cli, backend, account, subscription
 
+**Provider Auth**:
+The persisted OAuth credential state for a Provider stored on a Worker Node and snapshotted into each ephemeral Runner for execution.
+_Avoid_: session, login state, token folder
+
 **Quota Snapshot**:
 A point-in-time reading of a Provider's remaining subscription allowance across its rate-limit windows (such as 5-hour or weekly buckets) and their reset timestamps, used for observability.
 _Avoid_: consumption, usage log, token counter

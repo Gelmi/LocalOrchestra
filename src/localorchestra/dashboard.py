@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -9,14 +11,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from fastapi import FastAPI, Form, HTTPException, Request
+from fastapi import FastAPI, Form, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from localorchestra.config import OrchestratorConfig
+from localorchestra.auth_login import (
+    LoginConflictError,
+    LoginNodeUnavailableError,
+    LoginSessionManager,
+)
+from localorchestra.config import OrchestratorConfig, apply_provider_override
 from localorchestra.db import Database
-from localorchestra.models import NodeTelemetry, PrStage, QuotaSnapshot, Run, RunStatus
+from localorchestra.models import NodeTelemetry, ProviderOverride, PrStage, QuotaSnapshot, Run, RunStatus
+from localorchestra.provider import build_provider_adapters
 from localorchestra.runner import Runner
 
 if TYPE_CHECKING:
@@ -71,12 +79,18 @@ def create_dashboard_app(
     runners: dict[str, Runner],
     *,
     orchestrator: Orchestrator | None = None,
+    login_manager: LoginSessionManager | None = None,
 ) -> FastAPI:
     """Create the FastAPI ASGI application serving the live Web Dashboard and controls."""
     app = FastAPI(title="LocalOrchestra Dashboard")
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
     telemetry_cache = _TelemetryCache(runners)
+    active_login_manager = (
+        login_manager
+        if login_manager is not None
+        else (orchestrator.login_manager if orchestrator is not None else LoginSessionManager(config, runners))
+    )
 
     def _controls_context() -> dict:
         return {"paused": db.is_paused()}
@@ -161,12 +175,40 @@ def create_dashboard_app(
         ]
         return {"nodes": nodes}
 
+    def _provider_auth_status(provider_name: str, telemetry_map: dict[str, NodeTelemetry]) -> dict:
+        if orchestrator is not None:
+            return orchestrator.get_provider_auth_status(provider_name)
+        pc = next((p for p in config.providers if p.name == provider_name), None)
+        if pc is None:
+            return {"authenticated": False, "auth_dir": None, "worker_node": None}
+        adapters = build_provider_adapters([pc.model_copy(update={"enabled": True})])
+        adapter = adapters.get(provider_name)
+        if adapter is None:
+            return {"authenticated": False, "auth_dir": None, "worker_node": None}
+        for nc in sorted(config.worker_nodes, key=lambda n: n.priority):
+            runner = runners.get(nc.name)
+            tel = telemetry_map.get(nc.name)
+            if runner is not None and tel is not None and tel.reachable:
+                mount = adapter.resolve_auth_mount(pc, nc)
+                if mount is None:
+                    return {"authenticated": False, "auth_dir": None, "worker_node": nc.name}
+                return {
+                    "authenticated": runner.has_auth_dir(mount.node_dir),
+                    "auth_dir": mount.node_dir,
+                    "worker_node": nc.name,
+                }
+        return {"authenticated": False, "auth_dir": None, "worker_node": None}
+
     def _providers_context() -> dict:
         cooldowns = db.list_cooldowns()
         quotas = db.list_quota_snapshots()
+        overrides = db.list_provider_overrides()
+        telemetry_map = telemetry_cache.get_all()
         now = datetime.now(UTC)
         providers: list[dict] = []
-        for pc in config.providers:
+        for base_pc in config.providers:
+            override = overrides.get(base_pc.name)
+            pc = apply_provider_override(base_pc, override)
             cd = cooldowns.get(pc.name)
             remaining = ""
             reason = ""
@@ -176,16 +218,25 @@ def create_dashboard_app(
                 mins, rem_s = divmod(secs, 60)
                 remaining = f"{mins}m {rem_s:02d}s"
             quota_view = _format_quota_snapshot(quotas.get(pc.name), now=now)
+            auth_status = _provider_auth_status(pc.name, telemetry_map)
             providers.append(
                 {
                     "name": pc.name,
                     "enabled": pc.enabled,
                     "model": pc.model or "default",
+                    "model_raw": pc.model or "",
+                    "effort": pc.effort or "",
                     "active_slots": db.count_active_runs_for_provider(pc.name),
                     "max_concurrent": pc.max_concurrent,
+                    "has_override": override is not None,
                     "cooling": cd is not None,
                     "cooldown_remaining": remaining,
                     "cooldown_reason": reason,
+                    "auth_authenticated": auth_status["authenticated"],
+                    "auth_dir": auth_status["auth_dir"],
+                    "auth_synced_nodes": auth_status.get("synced_nodes", 0),
+                    "auth_total_nodes": auth_status.get("total_nodes", len(config.worker_nodes)),
+                    "auth_pending_nodes": auth_status.get("pending_nodes", []),
                     **quota_view,
                 }
             )
@@ -273,6 +324,76 @@ def create_dashboard_app(
         db.clear_cooldown(provider_name)
         return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
 
+    @app.post("/controls/providers/{provider_name}/config", response_class=HTMLResponse)
+    def update_provider_config(
+        request: Request,
+        provider_name: str,
+        enabled: bool = Form(False),
+        model: str = Form(""),
+        effort: str = Form(""),
+        max_concurrent: int = Form(1),
+    ) -> HTMLResponse:
+        base_pc = next((p for p in config.providers if p.name == provider_name), None)
+        if base_pc is None:
+            raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+        if max_concurrent < 1:
+            raise HTTPException(status_code=400, detail="max_concurrent must be at least 1")
+        if orchestrator is not None:
+            try:
+                orchestrator.update_provider_override(
+                    provider_name,
+                    enabled=enabled,
+                    model=model,
+                    effort=effort,
+                    max_concurrent=max_concurrent,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+        else:
+            db.upsert_provider_override(
+                ProviderOverride(
+                    provider=provider_name,
+                    enabled=enabled,
+                    model=model.strip() or None,
+                    effort=effort.strip() or None,
+                    max_concurrent=max_concurrent,
+                )
+            )
+        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+
+    @app.post("/controls/providers/{provider_name}/config/reset", response_class=HTMLResponse)
+    def reset_provider_config(request: Request, provider_name: str) -> HTMLResponse:
+        base_pc = next((p for p in config.providers if p.name == provider_name), None)
+        if base_pc is None:
+            raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+        if orchestrator is not None:
+            orchestrator.reset_provider_override(provider_name)
+        else:
+            db.delete_provider_override(provider_name)
+        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+
+    @app.post("/controls/providers/{provider_name}/sync", response_class=HTMLResponse)
+    def sync_provider_auth(request: Request, provider_name: str) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        base_pc = next((p for p in config.providers if p.name == provider_name), None)
+        if base_pc is None:
+            raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+        orchestrator.sync_provider_auth(provider_name)
+        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+
+    @app.post("/controls/providers/{provider_name}/disconnect", response_class=HTMLResponse)
+    def disconnect_provider_auth(request: Request, provider_name: str) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        base_pc = next((p for p in config.providers if p.name == provider_name), None)
+        if base_pc is None:
+            raise HTTPException(status_code=404, detail=f"Provider '{provider_name}' not found")
+        orchestrator.disconnect_provider_auth(provider_name)
+        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+
     @app.post("/controls/runs/{run_id}/cancel", response_class=HTMLResponse)
     def cancel_active_run(request: Request, run_id: str) -> HTMLResponse:
         if orchestrator is None:
@@ -290,6 +411,100 @@ def create_dashboard_app(
             raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
         orchestrator.requeue_ticket(repo, ticket_number)
         return templates.TemplateResponse(request, "_queue.html", {"request": request, **_queue_context()})
+
+    @app.post("/controls/providers/{provider_name}/login/callback")
+    def forward_provider_login_callback(
+        provider_name: str,
+        callback_url: str = Form(...),
+    ) -> dict[str, str | int]:
+        try:
+            status_code, detail = active_login_manager.forward_callback(provider_name, callback_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except LoginNodeUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if status_code >= 500:
+            raise HTTPException(status_code=502, detail=detail or f"Loopback callback failed (HTTP {status_code})")
+        return {"status": status_code, "detail": detail or "Callback forwarded"}
+
+    @app.websocket("/ws/providers/{provider_name}/login")
+    async def provider_login_ws(websocket: WebSocket, provider_name: str) -> None:
+        await websocket.accept()
+        worker_node = websocket.query_params.get("worker_node") or None
+        try:
+            session = active_login_manager.start_session(provider_name, worker_node_name=worker_node)
+        except KeyError as exc:
+            await websocket.send_text(f"\r\nError: {exc}\r\n")
+            await websocket.close(code=4404, reason=str(exc))
+            return
+        except LoginConflictError as exc:
+            await websocket.send_text(f"\r\nError: {exc}\r\n")
+            await websocket.close(code=4409, reason=str(exc))
+            return
+        except (LoginNodeUnavailableError, ValueError) as exc:
+            await websocket.send_text(f"\r\nError: {exc}\r\n")
+            await websocket.close(code=4503, reason=str(exc))
+            return
+
+        stop_reading = asyncio.Event()
+
+        async def _pump_pty_to_ws() -> None:
+            try:
+                while not stop_reading.is_set():
+                    chunk = await asyncio.to_thread(session.read, 4096, 0.15)
+                    if chunk is None:
+                        continue
+                    if chunk == b"":
+                        break
+                    await websocket.send_text(chunk.decode("utf-8", errors="replace"))
+            except Exception:
+                pass
+            finally:
+                stop_reading.set()
+
+        reader_task = asyncio.create_task(_pump_pty_to_ws())
+        try:
+            while not stop_reading.is_set():
+                recv_task = asyncio.create_task(websocket.receive_text())
+                done, pending = await asyncio.wait(
+                    {recv_task, reader_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if reader_task in done:
+                    recv_task.cancel()
+                    break
+                msg = recv_task.result()
+                try:
+                    parsed = json.loads(msg)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict) and parsed.get("type") == "resize":
+                    rows = int(parsed.get("rows", 24))
+                    cols = int(parsed.get("cols", 100))
+                    session.resize(rows, cols)
+                elif isinstance(parsed, dict) and parsed.get("type") == "input":
+                    data = str(parsed.get("data", ""))
+                    session.write(data.encode("utf-8"))
+                else:
+                    session.write(msg.encode("utf-8"))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            stop_reading.set()
+            reader_task.cancel()
+            active_login_manager.close_session(provider_name, session)
+            if orchestrator is not None:
+                await asyncio.to_thread(
+                    orchestrator.on_provider_login_complete,
+                    provider_name,
+                    session.worker_node,
+                )
+            try:
+                await websocket.close()
+            except Exception:
+                pass
 
     return app
 

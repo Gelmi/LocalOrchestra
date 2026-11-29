@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
 import os
 import shlex
 import subprocess
+import tarfile
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -287,6 +290,37 @@ class Runner(ABC):
         """Read a small text file from the Worker Node (expanding leading ~/)."""
         return None
 
+    def has_auth_dir(self, path: str) -> bool:
+        """Return True if a non-empty Provider Auth directory exists on this Worker Node."""
+        return False
+
+    def forward_container_loopback_http(
+        self, container_name: str, url: str, *, timeout: int = 15
+    ) -> tuple[int, str]:
+        """Deliver a validated loopback HTTP request inside an active login container."""
+        return 501, "Callback forwarding not supported by this Runner"
+
+    def export_auth_archive(self, path: str) -> bytes | None:
+        """Package a Worker Node's Provider Auth directory as gzipped tar bytes."""
+        return None
+
+    def import_auth_archive(self, path: str, archive_bytes: bytes) -> bool:
+        """Replace a Worker Node's Provider Auth directory from gzipped tar bytes."""
+        return False
+
+    def remove_auth_dir(self, path: str) -> bool:
+        """Remove a Worker Node's Provider Auth directory cleanly."""
+        return False
+
+
+def _expand_node_path_expr(path: str) -> str:
+    """Return a shell-safe expression expanding leading ~/ on the target Worker Node."""
+    if path == "~":
+        return '"$HOME"'
+    if path.startswith("~/"):
+        return '"$HOME"/' + shlex.quote(path[2:])
+    return shlex.quote(path)
+
 
 class DockerRunner(Runner):
     """Manages ephemeral Docker containers for Runs on a Worker Node."""
@@ -554,16 +588,105 @@ class DockerRunner(Runner):
     def read_node_file(self, path: str) -> str | None:
         if not path:
             return None
-        path_expr = (
-            '"$HOME"/' + shlex.quote(path[2:])
-            if path.startswith("~/")
-            else shlex.quote(path)
-        )
+        path_expr = _expand_node_path_expr(path)
         try:
             res = self._transport.exec(["sh", "-lc", f"cat {path_expr}"], timeout=10)
         except (OSError, subprocess.SubprocessError):
             return None
         return res.stdout if res.returncode == 0 else None
+
+    def has_auth_dir(self, path: str) -> bool:
+        if not path:
+            return False
+        path_expr = _expand_node_path_expr(path)
+        try:
+            res = self._transport.exec(
+                ["sh", "-lc", f'test -d {path_expr} && [ -n "$(ls -A {path_expr} 2>/dev/null)" ]'],
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return res.returncode == 0
+
+    def forward_container_loopback_http(
+        self, container_name: str, url: str, *, timeout: int = 15
+    ) -> tuple[int, str]:
+        cmd = [
+            "docker", "exec", container_name,
+            "curl", "-sS", "-o", "-", "-w", "\n%{http_code}",
+            "--max-time", str(max(1, timeout - 2)),
+            url,
+        ]
+        try:
+            res = self._transport.exec(cmd, timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 502, f"Failed to reach login container: {exc}"
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or f"curl exited {res.returncode}").strip()
+            return 502, err[:300]
+        lines = res.stdout.splitlines()
+        if lines and lines[-1].strip().isdigit():
+            code = int(lines[-1].strip())
+            body = "\n".join(lines[:-1]).strip()
+            return code, body[:300]
+        return 200, res.stdout.strip()[:300]
+
+    def export_auth_archive(self, path: str) -> bytes | None:
+        if not path:
+            return None
+        path_expr = _expand_node_path_expr(path)
+        cmd = [
+            "sh",
+            "-lc",
+            f'test -d {path_expr} && [ -n "$(ls -A {path_expr} 2>/dev/null)" ] '
+            f"&& tar -czf - -C {path_expr} . | base64 | tr -d '\\n'",
+        ]
+        try:
+            res = self._transport.exec(cmd, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        try:
+            return base64.b64decode(res.stdout.strip())
+        except ValueError:
+            return None
+
+    def import_auth_archive(self, path: str, archive_bytes: bytes) -> bool:
+        if not path or not archive_bytes:
+            return False
+        path_expr = _expand_node_path_expr(path)
+        tmp_res = self._transport.exec(["mktemp", "-t", "orch-auth-XXXXXX.b64"], timeout=10)
+        if tmp_res.returncode != 0 or not tmp_res.stdout.strip():
+            return False
+        tmp_path = tmp_res.stdout.strip()
+        try:
+            b64_payload = base64.b64encode(archive_bytes).decode("ascii")
+            self._transport.write_file(tmp_path, b64_payload)
+            q_tmp = shlex.quote(tmp_path)
+            extract_cmd = (
+                f"rm -rf {path_expr} && mkdir -p {path_expr} && chmod 700 {path_expr} "
+                f"&& base64 -d {q_tmp} | tar -xzf - -C {path_expr}; "
+                f"rc=$?; rm -f {q_tmp}; exit $rc"
+            )
+            res = self._transport.exec(["sh", "-lc", extract_cmd], timeout=30)
+            return res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            try:
+                self._transport.exec(["rm", "-f", tmp_path], timeout=10)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return False
+
+    def remove_auth_dir(self, path: str) -> bool:
+        if not path:
+            return False
+        path_expr = _expand_node_path_expr(path)
+        try:
+            res = self._transport.exec(["sh", "-lc", f"rm -rf {path_expr}"], timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return res.returncode == 0
 
     def run_probe(
         self,
@@ -761,6 +884,9 @@ class FakeRunner(Runner):
         self.probe_results: dict[str, ProbeResult] = {}
         self.default_probe_result: ProbeResult = ProbeResult(returncode=0, stdout="", stderr="")
         self.node_files: dict[str, str] = {}
+        self.auth_dirs: dict[str, dict[str, str]] = {}
+        self.forwarded_callbacks: list[tuple[str, str]] = []
+        self.callback_forward_result: tuple[int, str] = (200, "OK")
         self.pushed_branches: list[tuple[str, str]] = []
         self.cleaned_workdirs: list[str] = []
         self.orphaned_containers: set[str] = set()
@@ -911,4 +1037,69 @@ class FakeRunner(Runner):
         return self.default_probe_result
 
     def read_node_file(self, path: str) -> str | None:
-        return self.node_files.get(path)
+        if path in self.node_files:
+            return self.node_files[path]
+        for auth_dir, files in self.auth_dirs.items():
+            prefix = auth_dir.rstrip("/") + "/"
+            if path.startswith(prefix):
+                rel = path[len(prefix) :]
+                if rel in files:
+                    return files[rel]
+        return None
+
+    def has_auth_dir(self, path: str) -> bool:
+        if not path:
+            return False
+        if bool(self.auth_dirs.get(path)):
+            return True
+        prefix = path.rstrip("/") + "/"
+        return any(k.startswith(prefix) for k in self.node_files)
+
+    def forward_container_loopback_http(
+        self, container_name: str, url: str, *, timeout: int = 15
+    ) -> tuple[int, str]:
+        self.forwarded_callbacks.append((container_name, url))
+        return self.callback_forward_result
+
+    def export_auth_archive(self, path: str) -> bytes | None:
+        files = dict(self.auth_dirs.get(path) or {})
+        prefix = path.rstrip("/") + "/"
+        for k, v in self.node_files.items():
+            if k.startswith(prefix):
+                files.setdefault(k[len(prefix) :], v)
+        if not files:
+            return None
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for rel in sorted(files):
+                data = files[rel].encode("utf-8")
+                info = tarfile.TarInfo(name=rel)
+                info.size = len(data)
+                info.mtime = 0
+                tf.addfile(info, io.BytesIO(data))
+        return buf.getvalue()
+
+    def import_auth_archive(self, path: str, archive_bytes: bytes) -> bool:
+        if not self.telemetry.reachable or not archive_bytes:
+            return False
+        extracted: dict[str, str] = {}
+        try:
+            with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+                for member in tf.getmembers():
+                    if member.isfile():
+                        f = tf.extractfile(member)
+                        if f is not None:
+                            extracted[member.name.removeprefix("./")] = f.read().decode("utf-8", errors="replace")
+        except (tarfile.TarError, OSError):
+            return False
+        self.auth_dirs[path] = extracted
+        return True
+
+    def remove_auth_dir(self, path: str) -> bool:
+        if not self.telemetry.reachable:
+            return False
+        self.auth_dirs.pop(path, None)
+        prefix = path.rstrip("/") + "/"
+        for k in [k for k in self.node_files if k.startswith(prefix)]:
+            self.node_files.pop(k, None)
+        return True

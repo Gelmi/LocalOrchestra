@@ -9,7 +9,7 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
-from localorchestra.models import NodeTelemetry, TaskType
+from localorchestra.models import NodeTelemetry, ProviderOverride, TaskType
 
 
 class ProjectConfig(BaseModel):
@@ -64,6 +64,7 @@ class WorkerNodeConfig(BaseModel):
     max_load_avg: float | None = None
     mirror_base: str = "/var/cache/orchestrator/repos"
     cache_base: str = "/var/cache/orchestrator/caches"
+    auth_base: str = "~/.localorchestra/auth"
     provider_credentials: dict[str, ProviderCredentialsConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -110,6 +111,22 @@ class OrchestratorConfig(BaseModel):
     dashboard_enabled: bool = True
     dashboard_bind: str = "0.0.0.0"
     dashboard_port: int = 8420
+
+
+def apply_provider_override(
+    base: ProviderConfig, override: ProviderOverride | None
+) -> ProviderConfig:
+    """Return effective ProviderConfig with SQLite operational override applied."""
+    if override is None:
+        return base
+    return base.model_copy(
+        update={
+            "enabled": override.enabled,
+            "model": override.model,
+            "effort": override.effort,
+            "max_concurrent": override.max_concurrent,
+        }
+    )
 
 
 def _parse_structured_file(path: Path) -> dict | list:

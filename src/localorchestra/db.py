@@ -10,6 +10,7 @@ from pathlib import Path
 
 from localorchestra.models import (
     PrLifecycle,
+    ProviderOverride,
     PrStage,
     QuotaGroup,
     QuotaSnapshot,
@@ -96,6 +97,31 @@ CREATE TABLE IF NOT EXISTS provider_quotas (
     fetched_at TEXT NOT NULL,
     groups_json TEXT NOT NULL DEFAULT '[]',
     unavailable_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS provider_overrides (
+    provider TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL,
+    model TEXT,
+    effort TEXT,
+    max_concurrent INTEGER NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS provider_auth_state (
+    provider TEXT PRIMARY KEY,
+    source_node TEXT NOT NULL,
+    auth_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS provider_auth_node_sync (
+    provider TEXT NOT NULL,
+    worker_node TEXT NOT NULL,
+    synced_hash TEXT,
+    pending_cleanup INTEGER NOT NULL DEFAULT 0,
+    synced_at TEXT,
+    PRIMARY KEY (provider, worker_node)
 );
 """
 
@@ -508,6 +534,126 @@ class Database:
             ).fetchall()
             return {row["provider"]: _row_to_quota_snapshot(row) for row in rows}
 
+    def delete_quota_snapshot(self, provider: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM provider_quotas WHERE provider = ?", (provider,))
+            self._conn.commit()
+
+    # -- Provider runtime config overrides (ADR-0005) -------------------------
+
+    def upsert_provider_override(self, override: ProviderOverride) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO provider_overrides
+                   (provider, enabled, model, effort, max_concurrent, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    override.provider,
+                    1 if override.enabled else 0,
+                    override.model,
+                    override.effort,
+                    override.max_concurrent,
+                    _now_str(),
+                ),
+            )
+            self._conn.commit()
+
+    def get_provider_override(self, provider: str) -> ProviderOverride | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT provider, enabled, model, effort, max_concurrent FROM provider_overrides WHERE provider = ?",
+                (provider,),
+            ).fetchone()
+            return _row_to_provider_override(row) if row else None
+
+    def list_provider_overrides(self) -> dict[str, ProviderOverride]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT provider, enabled, model, effort, max_concurrent FROM provider_overrides"
+            ).fetchall()
+            return {row["provider"]: _row_to_provider_override(row) for row in rows}
+
+    def delete_provider_override(self, provider: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM provider_overrides WHERE provider = ?", (provider,))
+            self._conn.commit()
+
+    # -- Provider Auth sync state across Worker Nodes (ADR-0005) --------------
+
+    def set_provider_auth_state(self, provider: str, source_node: str, auth_hash: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO provider_auth_state
+                   (provider, source_node, auth_hash, updated_at)
+                   VALUES (?, ?, ?, ?)""",
+                (provider, source_node, auth_hash, _now_str()),
+            )
+            self._conn.commit()
+
+    def get_provider_auth_state(self, provider: str) -> tuple[str, str] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT source_node, auth_hash FROM provider_auth_state WHERE provider = ?",
+                (provider,),
+            ).fetchone()
+            return (str(row["source_node"]), str(row["auth_hash"])) if row else None
+
+    def delete_provider_auth_state(self, provider: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM provider_auth_state WHERE provider = ?", (provider,))
+            self._conn.commit()
+
+    def set_node_auth_sync(
+        self,
+        provider: str,
+        worker_node: str,
+        synced_hash: str | None,
+        *,
+        pending_cleanup: bool = False,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO provider_auth_node_sync
+                   (provider, worker_node, synced_hash, pending_cleanup, synced_at)
+                   VALUES (?, ?, ?, ?, ?)""",
+                (
+                    provider,
+                    worker_node,
+                    synced_hash,
+                    1 if pending_cleanup else 0,
+                    _now_str(),
+                ),
+            )
+            self._conn.commit()
+
+    def get_node_auth_sync(self, provider: str, worker_node: str) -> tuple[str | None, bool] | None:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT synced_hash, pending_cleanup
+                   FROM provider_auth_node_sync
+                   WHERE provider = ? AND worker_node = ?""",
+                (provider, worker_node),
+            ).fetchone()
+            if row is None:
+                return None
+            return (str(row["synced_hash"]) if row["synced_hash"] is not None else None, bool(row["pending_cleanup"]))
+
+    def list_node_auth_sync(self, provider: str) -> dict[str, tuple[str | None, bool]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT worker_node, synced_hash, pending_cleanup
+                   FROM provider_auth_node_sync
+                   WHERE provider = ?""",
+                (provider,),
+            ).fetchall()
+            return {
+                str(row["worker_node"]): (
+                    str(row["synced_hash"]) if row["synced_hash"] is not None else None,
+                    bool(row["pending_cleanup"]),
+                )
+                for row in rows
+            }
+
     # -- Orchestrator global state (pause/resume) -----------------------------
 
     def is_paused(self) -> bool:
@@ -559,4 +705,14 @@ def _row_to_quota_snapshot(row: sqlite3.Row) -> QuotaSnapshot:
         fetched_at=datetime.fromisoformat(row["fetched_at"]),
         groups=[QuotaGroup.model_validate(g) for g in groups_raw],
         unavailable_reason=row["unavailable_reason"],
+    )
+
+
+def _row_to_provider_override(row: sqlite3.Row) -> ProviderOverride:
+    return ProviderOverride(
+        provider=row["provider"],
+        enabled=bool(row["enabled"]),
+        model=row["model"],
+        effort=row["effort"],
+        max_concurrent=int(row["max_concurrent"]),
     )

@@ -23,9 +23,39 @@
       <div class="md-provider-item__identity">
         <span class="md-provider-item__name">{{ p.name }}</span>
         <span class="md-chip md-chip--neutral md-mono">{{ p.model }}</span>
+        {% if p.effort %}
+        <span class="md-chip md-chip--neutral md-mono">effort:{{ p.effort }}</span>
+        {% endif %}
         <span class="md-chip md-chip--neutral md-mono">Slots {{ p.active_slots }}/{{ p.max_concurrent }}</span>
+        {% if p.has_override %}
+        <span class="md-chip md-chip--neutral" title="Overridden via Dashboard (SQLite)">customized</span>
+        {% endif %}
       </div>
       <div class="md-provider-item__meta">
+        {% if p.auth_authenticated %}
+          <span class="md-chip md-chip--ok" title="Provider Auth present{% if p.auth_dir %} ({{ p.auth_dir }}){% endif %}">
+            <span class="material-symbols-outlined" aria-hidden="true">verified_user</span>
+            authenticated
+          </span>
+          {% if p.auth_total_nodes > 1 %}
+            {% if p.auth_pending_nodes %}
+              <span class="md-chip md-chip--warn" title="Pending sync on: {{ p.auth_pending_nodes | join(', ') }}">
+                <span class="material-symbols-outlined" aria-hidden="true">sync_problem</span>
+                {{ p.auth_pending_nodes | join(', ') }} pending
+              </span>
+            {% else %}
+              <span class="md-chip md-chip--neutral" title="Provider Auth synced across all Worker Nodes">
+                <span class="material-symbols-outlined" aria-hidden="true">sync</span>
+                {{ p.auth_synced_nodes }}/{{ p.auth_total_nodes }} nodes
+              </span>
+            {% endif %}
+          {% endif %}
+        {% else %}
+          <span class="md-chip md-chip--neutral" title="No Provider Auth found{% if p.auth_dir %} at {{ p.auth_dir }}{% endif %}">
+            <span class="material-symbols-outlined" aria-hidden="true">no_accounts</span>
+            not authenticated
+          </span>
+        {% endif %}
         {% if not p.enabled %}
           <span class="md-chip md-chip--warn">
             <span class="material-symbols-outlined" aria-hidden="true">block</span>
@@ -54,6 +84,58 @@
               Clear
             </button>
           {% endif %}
+          {% if p.auth_authenticated and p.auth_total_nodes > 1 %}
+            <button
+              type="button"
+              class="md-btn md-btn--outlined md-btn--sm"
+              hx-post="/controls/providers/{{ p.name }}/sync"
+              hx-target="#providers-panel"
+              hx-swap="innerHTML"
+              title="Sync Provider Auth across all reachable Worker Nodes"
+            >
+              <span class="material-symbols-outlined md-spin-on-load" aria-hidden="true">sync</span>
+              Sync
+            </button>
+          {% endif %}
+          {% if p.auth_authenticated %}
+            <button
+              type="button"
+              class="md-btn md-btn--outlined md-btn--sm"
+              hx-post="/controls/providers/{{ p.name }}/disconnect"
+              hx-target="#providers-panel"
+              hx-swap="innerHTML"
+              hx-confirm="Disconnect Provider Auth for {{ p.name }} across all Worker Nodes?"
+              title="Disconnect Provider Auth across all Worker Nodes"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">logout</span>
+              Disconnect
+            </button>
+          {% endif %}
+          <button
+            type="button"
+            class="md-btn md-btn--tonal md-btn--sm"
+            data-provider="{{ p.name }}"
+            onclick="window.openProviderAuthModal(this.dataset.provider)"
+            title="Authenticate {{ p.name }} via embedded Web Terminal"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">key</span>
+            Authenticate
+          </button>
+          <button
+            type="button"
+            class="md-btn md-btn--outlined md-btn--sm"
+            data-provider="{{ p.name }}"
+            data-enabled="{{ 'true' if p.enabled else 'false' }}"
+            data-model="{{ p.model_raw }}"
+            data-effort="{{ p.effort }}"
+            data-max-concurrent="{{ p.max_concurrent }}"
+            data-has-override="{{ 'true' if p.has_override else 'false' }}"
+            onclick="window.openProviderConfigModal(this)"
+            title="Configure operational settings for {{ p.name }}"
+          >
+            <span class="material-symbols-outlined" aria-hidden="true">tune</span>
+            Configure
+          </button>
           {% if p.enabled %}
             <button
               type="button"

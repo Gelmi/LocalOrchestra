@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -14,12 +15,20 @@ from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from pathlib import Path
 
-from localorchestra.config import OrchestratorConfig, ProjectConfig, ProviderConfig, WorkerNodeConfig
+from localorchestra.auth_login import LoginSessionManager
+from localorchestra.config import (
+    OrchestratorConfig,
+    ProjectConfig,
+    ProviderConfig,
+    WorkerNodeConfig,
+    apply_provider_override,
+)
 from localorchestra.db import Database
 from localorchestra.frontier import compute_frontier
 from localorchestra.models import (
     CiStatus,
     PrLifecycle,
+    ProviderOverride,
     PrStage,
     QuotaSnapshot,
     ReviewVerdict,
@@ -31,7 +40,7 @@ from localorchestra.models import (
     TicketState,
 )
 from localorchestra.prompts import build_implement_prompt, build_review_prompt, build_rework_prompt
-from localorchestra.provider import ProviderAdapter
+from localorchestra.provider import ProviderAdapter, build_provider_adapters
 from localorchestra.runner import Runner, RunnerResult
 from localorchestra.tracker import TicketTracker
 
@@ -100,6 +109,69 @@ class Orchestrator:
         self._quota_thread: threading.Thread | None = None
         self._quota_pool: ThreadPoolExecutor | None = None
         self._shutting_down = False
+        self.login_manager = LoginSessionManager(config, runners, adapters=providers)
+        for pc in self.get_effective_provider_configs():
+            self._sync_provider_adapter(pc)
+
+    def get_effective_provider_config(self, provider_name: str) -> ProviderConfig | None:
+        """Return ProviderConfig with any SQLite operational override applied."""
+        base = next((p for p in self.config.providers if p.name == provider_name), None)
+        if base is None:
+            return None
+        return apply_provider_override(base, self.db.get_provider_override(provider_name))
+
+    def get_effective_provider_configs(self) -> list[ProviderConfig]:
+        """Return all configured ProviderConfigs with SQLite operational overrides applied."""
+        overrides = self.db.list_provider_overrides()
+        return [apply_provider_override(pc, overrides.get(pc.name)) for pc in self.config.providers]
+
+    def _sync_provider_adapter(self, effective: ProviderConfig) -> None:
+        adapter = self.providers.get(effective.name)
+        if adapter is not None:
+            adapter._model = effective.model
+            adapter._effort = effective.effort
+        elif effective.enabled:
+            built = build_provider_adapters([effective])
+            if effective.name in built:
+                self.providers[effective.name] = built[effective.name]
+
+    def update_provider_override(
+        self,
+        provider_name: str,
+        *,
+        enabled: bool,
+        model: str | None,
+        effort: str | None,
+        max_concurrent: int,
+    ) -> ProviderConfig:
+        """Persist an operational Provider override in SQLite and apply it immediately."""
+        base = next((p for p in self.config.providers if p.name == provider_name), None)
+        if base is None:
+            raise KeyError(f"Unknown Provider: {provider_name}")
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent must be at least 1")
+        clean_model = model.strip() if model and model.strip() else None
+        clean_effort = effort.strip() if effort and effort.strip() else None
+        override = ProviderOverride(
+            provider=provider_name,
+            enabled=enabled,
+            model=clean_model,
+            effort=clean_effort,
+            max_concurrent=max_concurrent,
+        )
+        self.db.upsert_provider_override(override)
+        effective = apply_provider_override(base, override)
+        self._sync_provider_adapter(effective)
+        return effective
+
+    def reset_provider_override(self, provider_name: str) -> ProviderConfig:
+        """Remove a Provider's SQLite override and revert to config.yaml defaults."""
+        base = next((p for p in self.config.providers if p.name == provider_name), None)
+        if base is None:
+            raise KeyError(f"Unknown Provider: {provider_name}")
+        self.db.delete_provider_override(provider_name)
+        self._sync_provider_adapter(base)
+        return base
 
     def recover_on_startup(self) -> list[Run]:
         """Abort stale running/queued Runs, remove matching orphaned containers, and release stuck claims."""
@@ -244,6 +316,7 @@ class Orchestrator:
     def shutdown(self) -> None:
         """Wait for any background daemon Runs and close the pool."""
         self._shutting_down = True
+        self.login_manager.close_all()
         self._quota_stop_event.set()
         if self._quota_thread is not None:
             self._quota_thread.join(timeout=5)
@@ -290,7 +363,7 @@ class Orchestrator:
 
     def refresh_provider_quota(self, provider_name: str) -> QuotaSnapshot | None:
         """Probe and persist a fresh Quota Snapshot for one enabled Provider (deduplicated)."""
-        pc = next((p for p in self.config.providers if p.name == provider_name), None)
+        pc = self.get_effective_provider_config(provider_name)
         adapter = self.providers.get(provider_name)
         if pc is None or adapter is None or not pc.enabled:
             return None
@@ -336,7 +409,7 @@ class Orchestrator:
     def refresh_all_provider_quotas(self) -> dict[str, QuotaSnapshot]:
         """Probe and persist Quota Snapshots for all enabled Providers concurrently."""
         enabled_names = [
-            pc.name for pc in self.config.providers if pc.enabled and pc.name in self.providers
+            pc.name for pc in self.get_effective_provider_configs() if pc.enabled and pc.name in self.providers
         ]
         if not enabled_names:
             return {}
@@ -371,6 +444,210 @@ class Orchestrator:
             pool.submit(self.refresh_provider_quota, provider_name)
         except RuntimeError:
             pass
+
+    def on_provider_login_complete(self, provider_name: str, source_worker_node: str) -> None:
+        """Post-login hook: sync Provider Auth to online Worker Nodes and refresh Quota Snapshot."""
+        try:
+            self.sync_provider_auth(provider_name, source_worker_node=source_worker_node)
+        except Exception as exc:
+            logger.warning("Post-login Provider Auth sync failed for %s: %s", provider_name, exc)
+        self.refresh_provider_quota_async(provider_name)
+
+    def _resolve_provider_adapter_for_auth(
+        self, provider_name: str
+    ) -> tuple[ProviderConfig | None, ProviderAdapter | None]:
+        pc = self.get_effective_provider_config(provider_name)
+        if pc is None:
+            return None, None
+        adapter = self.providers.get(provider_name)
+        if adapter is None:
+            built = build_provider_adapters([pc.model_copy(update={"enabled": True})])
+            adapter = built.get(provider_name)
+        return pc, adapter
+
+    def sync_provider_auth(
+        self,
+        provider_name: str,
+        *,
+        source_worker_node: str | None = None,
+    ) -> dict:
+        """Export Provider Auth from source Worker Node and sync to all reachable Worker Nodes."""
+        pc, adapter = self._resolve_provider_adapter_for_auth(provider_name)
+        if pc is None or adapter is None:
+            return {"synced": [], "pending": [], "auth_hash": None}
+
+        nodes = sorted(self.config.worker_nodes, key=lambda n: n.priority)
+        node_by_name = {n.name: n for n in nodes}
+
+        state = self.db.get_provider_auth_state(provider_name)
+        candidate_sources: list[str] = []
+        if source_worker_node and source_worker_node in node_by_name:
+            candidate_sources.append(source_worker_node)
+        if state is not None and state[0] in node_by_name and state[0] not in candidate_sources:
+            candidate_sources.append(state[0])
+        for n in nodes:
+            if n.name not in candidate_sources:
+                candidate_sources.append(n.name)
+
+        src_node: WorkerNodeConfig | None = None
+        archive: bytes | None = None
+        for cand_name in candidate_sources:
+            cand_node = node_by_name[cand_name]
+            cand_runner = self.runners.get(cand_name)
+            if cand_runner is None:
+                continue
+            mount = adapter.resolve_auth_mount(pc, cand_node)
+            if mount is None:
+                continue
+            if not cand_runner.get_telemetry().reachable:
+                continue
+            exported = cand_runner.export_auth_archive(mount.node_dir)
+            if exported:
+                src_node = cand_node
+                archive = exported
+                break
+
+        if src_node is None or archive is None:
+            return {"synced": [], "pending": [n.name for n in nodes], "auth_hash": None}
+
+        auth_hash = hashlib.sha256(archive).hexdigest()[:16]
+        self.db.set_provider_auth_state(provider_name, src_node.name, auth_hash)
+        self.db.set_node_auth_sync(provider_name, src_node.name, auth_hash, pending_cleanup=False)
+
+        synced: list[str] = [src_node.name]
+        pending: list[str] = []
+        for target_node in nodes:
+            if target_node.name == src_node.name:
+                continue
+            target_runner = self.runners.get(target_node.name)
+            target_mount = adapter.resolve_auth_mount(pc, target_node)
+            if target_runner is None or target_mount is None:
+                pending.append(target_node.name)
+                continue
+            if not target_runner.get_telemetry().reachable:
+                pending.append(target_node.name)
+                continue
+            if target_runner.import_auth_archive(target_mount.node_dir, archive):
+                self.db.set_node_auth_sync(provider_name, target_node.name, auth_hash, pending_cleanup=False)
+                synced.append(target_node.name)
+            else:
+                pending.append(target_node.name)
+
+        return {"synced": synced, "pending": pending, "auth_hash": auth_hash}
+
+    def ensure_provider_auth_synced_for_node(
+        self, provider_name: str, worker_node_name: str
+    ) -> bool:
+        """Before dispatching a Run, apply pending cleanup or auto-sync stale Provider Auth."""
+        pc, adapter = self._resolve_provider_adapter_for_auth(provider_name)
+        if pc is None or adapter is None:
+            return False
+        target_node = next((n for n in self.config.worker_nodes if n.name == worker_node_name), None)
+        target_runner = self.runners.get(worker_node_name)
+        if target_node is None or target_runner is None:
+            return False
+        target_mount = adapter.resolve_auth_mount(pc, target_node)
+        if target_mount is None:
+            return False
+
+        node_sync = self.db.get_node_auth_sync(provider_name, worker_node_name)
+        if node_sync is not None and node_sync[1]:
+            if target_runner.remove_auth_dir(target_mount.node_dir):
+                self.db.set_node_auth_sync(provider_name, worker_node_name, None, pending_cleanup=False)
+
+        state = self.db.get_provider_auth_state(provider_name)
+        if state is None:
+            return True
+        source_node_name, expected_hash = state
+        if worker_node_name == source_node_name:
+            return True
+        current_sync = self.db.get_node_auth_sync(provider_name, worker_node_name)
+        if current_sync is not None and current_sync[0] == expected_hash and not current_sync[1]:
+            return True
+
+        source_node = next((n for n in self.config.worker_nodes if n.name == source_node_name), None)
+        source_runner = self.runners.get(source_node_name)
+        if source_node is None or source_runner is None:
+            return False
+        source_mount = adapter.resolve_auth_mount(pc, source_node)
+        if source_mount is None:
+            return False
+        archive = source_runner.export_auth_archive(source_mount.node_dir)
+        if not archive:
+            return False
+        if target_runner.import_auth_archive(target_mount.node_dir, archive):
+            self.db.set_node_auth_sync(provider_name, worker_node_name, expected_hash, pending_cleanup=False)
+            return True
+        return False
+
+    def disconnect_provider_auth(self, provider_name: str) -> dict:
+        """Remove Provider Auth on all online Worker Nodes, mark offline nodes for cleanup, and clear Quota Snapshot."""
+        self.login_manager.close_session(provider_name)
+        pc, adapter = self._resolve_provider_adapter_for_auth(provider_name)
+        cleaned: list[str] = []
+        pending_cleanup: list[str] = []
+        if pc is not None and adapter is not None:
+            for node in sorted(self.config.worker_nodes, key=lambda n: n.priority):
+                runner = self.runners.get(node.name)
+                mount = adapter.resolve_auth_mount(pc, node)
+                if runner is None or mount is None:
+                    self.db.set_node_auth_sync(provider_name, node.name, None, pending_cleanup=True)
+                    pending_cleanup.append(node.name)
+                    continue
+                if runner.get_telemetry().reachable and runner.remove_auth_dir(mount.node_dir):
+                    self.db.set_node_auth_sync(provider_name, node.name, None, pending_cleanup=False)
+                    cleaned.append(node.name)
+                else:
+                    self.db.set_node_auth_sync(provider_name, node.name, None, pending_cleanup=True)
+                    pending_cleanup.append(node.name)
+        self.db.delete_provider_auth_state(provider_name)
+        self.db.delete_quota_snapshot(provider_name)
+        return {"cleaned": cleaned, "pending_cleanup": pending_cleanup}
+
+    def get_provider_auth_status(self, provider_name: str) -> dict:
+        """Check Provider Auth presence and Worker Node sync summary."""
+        pc, adapter = self._resolve_provider_adapter_for_auth(provider_name)
+        total_nodes = len(self.config.worker_nodes)
+        if pc is None or adapter is None:
+            return {
+                "authenticated": False,
+                "auth_dir": None,
+                "worker_node": None,
+                "synced_nodes": 0,
+                "total_nodes": total_nodes,
+                "pending_nodes": [],
+            }
+        node_config, runner = self._select_probe_node()
+        mount = adapter.resolve_auth_mount(pc, node_config)
+        authenticated = False
+        if mount is not None and runner is not None:
+            authenticated = runner.has_auth_dir(mount.node_dir)
+
+        state = self.db.get_provider_auth_state(provider_name)
+        node_sync_map = self.db.list_node_auth_sync(provider_name)
+        synced_nodes = 0
+        pending_nodes: list[str] = []
+        if state is not None:
+            _, expected_hash = state
+            for nc in sorted(self.config.worker_nodes, key=lambda n: n.priority):
+                entry = node_sync_map.get(nc.name)
+                if entry is not None and entry[0] == expected_hash and not entry[1]:
+                    synced_nodes += 1
+                else:
+                    pending_nodes.append(nc.name)
+            if not authenticated and synced_nodes > 0:
+                authenticated = True
+        elif authenticated:
+            synced_nodes = 1
+
+        return {
+            "authenticated": authenticated,
+            "auth_dir": mount.node_dir if mount else None,
+            "worker_node": node_config.name if node_config else None,
+            "synced_nodes": synced_nodes,
+            "total_nodes": total_nodes,
+            "pending_nodes": pending_nodes,
+        }
 
     def _select_probe_node(self) -> tuple[WorkerNodeConfig | None, Runner | None]:
         """Select highest-priority reachable Worker Node for running a quota probe."""
@@ -763,8 +1040,13 @@ class Orchestrator:
         self, ctx: _RunContext
     ) -> tuple[RunnerResult | None, Run | None]:
         docker_image = ctx.project.docker_image or self.config.universal_docker_image
+        self.ensure_provider_auth_synced_for_node(
+            ctx.target.provider.name, ctx.target.worker_node_config.name
+        )
         session_mount = ctx.target.provider.resolve_session_mount(
-            ctx.target.provider_config, ctx.target.worker_node_config
+            ctx.target.provider_config,
+            ctx.target.worker_node_config,
+            runner=ctx.target.runner,
         )
         model_override = ctx.target.provider_config.rework_model if ctx.escalate_model else None
         effort_override = ctx.target.provider_config.rework_effort if ctx.escalate_model else None
@@ -931,13 +1213,14 @@ class Orchestrator:
         allow_override: bool = True,
     ) -> tuple[ProviderAdapter | None, ProviderConfig | None]:
         """Select an eligible Provider, honoring overrides and progressive exclusion."""
-        config_by_name = {pc.name: pc for pc in self.config.providers}
+        effective_configs = self.get_effective_provider_configs()
+        config_by_name = {pc.name: pc for pc in effective_configs}
         forced = _extract_provider_override(ticket) if allow_override else None
         if forced is not None:
             return self._check_provider_eligible(forced, config_by_name)
 
         ranked_names = self.config.task_preferences.get(task) or [
-            pc.name for pc in self.config.providers
+            pc.name for pc in effective_configs
         ]
         excluded = set(exclude_providers or ())
 
