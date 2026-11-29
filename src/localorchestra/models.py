@@ -107,6 +107,19 @@ class ProviderOverride(BaseModel):
     max_concurrent: int = 1
 
 
+class ProjectRecord(BaseModel):
+    """Full Project record persisted in SQLite on top of read-only YAML (ADR-0006)."""
+
+    repo: str
+    enabled: bool = True
+    clone_url: str | None = None
+    docker_image: str | None = None
+    check_commands: list[str] = Field(default_factory=list)
+    cache_volumes: dict[str, str] = Field(default_factory=dict)
+    deleted: bool = False
+    updated_at: datetime | None = None
+
+
 class QuotaBucket(BaseModel):
     """Single rate-limit window reading inside a Provider Quota Snapshot."""
 

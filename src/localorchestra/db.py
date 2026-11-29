@@ -10,6 +10,7 @@ from pathlib import Path
 
 from localorchestra.models import (
     PrLifecycle,
+    ProjectRecord,
     ProviderOverride,
     PrStage,
     QuotaGroup,
@@ -122,6 +123,23 @@ CREATE TABLE IF NOT EXISTS provider_auth_node_sync (
     pending_cleanup INTEGER NOT NULL DEFAULT 0,
     synced_at TEXT,
     PRIMARY KEY (provider, worker_node)
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    repo TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    clone_url TEXT,
+    docker_image TEXT,
+    check_commands_json TEXT NOT NULL DEFAULT '[]',
+    cache_volumes_json TEXT NOT NULL DEFAULT '{}',
+    deleted INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS project_poll_status (
+    repo TEXT PRIMARY KEY,
+    last_error TEXT,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
 """
 
@@ -325,6 +343,9 @@ class Database:
 
     def count_active_runs_for_provider(self, provider: str) -> int:
         return self._count_active_runs("provider", provider)
+
+    def count_active_runs_for_repo(self, repo: str) -> int:
+        return self._count_active_runs("repo", repo)
 
     def _count_active_runs(self, column: str, value: str) -> int:
         with self._lock:
@@ -654,6 +675,66 @@ class Database:
                 for row in rows
             }
 
+    # -- Dynamic Projects registry & poll status (ADR-0006) -------------------
+
+    def upsert_project(self, record: ProjectRecord) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT OR REPLACE INTO projects
+                   (repo, enabled, clone_url, docker_image, check_commands_json,
+                    cache_volumes_json, deleted, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    record.repo,
+                    1 if record.enabled else 0,
+                    record.clone_url,
+                    record.docker_image,
+                    json.dumps(record.check_commands),
+                    json.dumps(record.cache_volumes),
+                    1 if record.deleted else 0,
+                    _now_str(),
+                ),
+            )
+            self._conn.commit()
+
+    def get_project(self, repo: str) -> ProjectRecord | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM projects WHERE repo = ?",
+                (repo,),
+            ).fetchone()
+            return _row_to_project_record(row) if row else None
+
+    def list_project_records(self) -> dict[str, ProjectRecord]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM projects ORDER BY rowid ASC").fetchall()
+            return {str(row["repo"]): _row_to_project_record(row) for row in rows}
+
+    def delete_project_record(self, repo: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM projects WHERE repo = ?", (repo,))
+            self._conn.commit()
+
+    def set_project_poll_error(self, repo: str, error: str | None) -> None:
+        with self._lock:
+            if error is None:
+                self._conn.execute("DELETE FROM project_poll_status WHERE repo = ?", (repo,))
+            else:
+                self._conn.execute(
+                    """INSERT OR REPLACE INTO project_poll_status
+                       (repo, last_error, updated_at)
+                       VALUES (?, ?, ?)""",
+                    (repo, error, _now_str()),
+                )
+            self._conn.commit()
+
+    def list_project_poll_errors(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT repo, last_error FROM project_poll_status WHERE last_error IS NOT NULL"
+            ).fetchall()
+            return {str(row["repo"]): str(row["last_error"]) for row in rows}
+
     # -- Orchestrator global state (pause/resume) -----------------------------
 
     def is_paused(self) -> bool:
@@ -715,4 +796,19 @@ def _row_to_provider_override(row: sqlite3.Row) -> ProviderOverride:
         model=row["model"],
         effort=row["effort"],
         max_concurrent=int(row["max_concurrent"]),
+    )
+
+
+def _row_to_project_record(row: sqlite3.Row) -> ProjectRecord:
+    updated_raw = row["updated_at"]
+    updated_at = datetime.fromisoformat(updated_raw) if updated_raw else None
+    return ProjectRecord(
+        repo=str(row["repo"]),
+        enabled=bool(row["enabled"]),
+        clone_url=row["clone_url"],
+        docker_image=row["docker_image"],
+        check_commands=list(json.loads(row["check_commands_json"] or "[]")),
+        cache_volumes=dict(json.loads(row["cache_volumes_json"] or "{}")),
+        deleted=bool(row["deleted"]),
+        updated_at=updated_at,
     )

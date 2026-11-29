@@ -16,6 +16,10 @@ _Avoid_: issue tracker, ticket manager, board
 The system where branches, Pull Requests, and code reviews live (GitHub).
 _Avoid_: code host, forge, repo
 
+**Project**:
+A single `owner/repo` registered with the Orchestrator as a unit of polling, Runner configuration, and operational control across its Ticket Tracker and Git Host.
+_Avoid_: repo, repository, workspace
+
 **Task**:
 A recurring kind of work performed by the Orchestrator, such as `explore`, `implement`, `review`, or `rework`.
 _Avoid_: job, workflow, action

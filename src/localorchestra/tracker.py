@@ -89,6 +89,15 @@ class TicketTracker(ABC):
         """Return Git Host PR state (`OPEN`, `MERGED`, or `CLOSED`)."""
         return "OPEN"
 
+    def validate_repo_access(self, repo: str) -> None:
+        """Verify that *repo* (`owner/repo`) exists and is accessible on the Git Host."""
+        del repo
+        return None
+
+    def list_accessible_repos(self, limit: int = 100) -> list[str]:
+        """Return `owner/repo` identifiers accessible to the authenticated Git Host account."""
+        return []
+
 
 class GitHubTracker(TicketTracker):
     """Implementation that shells out to `gh` CLI."""
@@ -272,6 +281,37 @@ class GitHubTracker(TicketTracker):
         )
         return raw.strip().upper() or "OPEN"
 
+    def validate_repo_access(self, repo: str) -> None:
+        cmd = ["gh", "repo", "view", repo, "--json", "nameWithOwner"]
+        logger.debug("gh: %s", " ".join(cmd))
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise ValueError(
+                f"Cannot access GitHub repository '{repo}': {detail or f'gh exited with code {result.returncode}'}"
+            )
+
+    def list_accessible_repos(self, limit: int = 100) -> list[str]:
+        cmd = [
+            "gh",
+            "repo",
+            "list",
+            "--limit",
+            str(limit),
+            "--json",
+            "nameWithOwner",
+            "--jq",
+            ".[].nameWithOwner",
+        ]
+        logger.debug("gh: %s", " ".join(cmd))
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(
+                f"Failed to list GitHub repositories: {detail or f'gh exited with code {result.returncode}'}"
+            )
+        return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
     @staticmethod
     def _gh(*args: str) -> str:
         cmd = ["gh", *args]
@@ -338,6 +378,7 @@ class FakeTracker(TicketTracker):
         self.repo_etags: dict[str, str] = {}
         self.poll_calls: list[tuple[str, str | None]] = []
         self.parsed_calls: int = 0
+        self.accessible_repos: list[str] | None = None
         self._next_pr = 100
 
     @property
@@ -482,3 +523,12 @@ class FakeTracker(TicketTracker):
                         return "MERGED"
                     return str(pr.get("state") or "OPEN").upper()
             return "OPEN"
+
+    def validate_repo_access(self, repo: str) -> None:
+        with self._lock:
+            if self.accessible_repos is not None and repo not in self.accessible_repos:
+                raise ValueError(f"Cannot access GitHub repository '{repo}': repository not found")
+
+    def list_accessible_repos(self, limit: int = 100) -> list[str]:
+        with self._lock:
+            return list((self.accessible_repos or [])[:limit])

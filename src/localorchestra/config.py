@@ -9,13 +9,14 @@ from typing import Literal
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
-from localorchestra.models import NodeTelemetry, ProviderOverride, TaskType
+from localorchestra.models import NodeTelemetry, ProjectRecord, ProviderOverride, TaskType
 
 
 class ProjectConfig(BaseModel):
     """One repository registered with the Orchestrator."""
 
     repo: str
+    enabled: bool = True
     clone_url: str | None = None
     docker_image: str | None = None
     check_commands: list[str] = Field(default_factory=list)
@@ -126,6 +127,39 @@ def apply_provider_override(
             "effort": override.effort,
             "max_concurrent": override.max_concurrent,
         }
+    )
+
+
+def resolve_effective_projects(
+    yaml_projects: list[ProjectConfig],
+    db_records: dict[str, ProjectRecord],
+) -> list[ProjectConfig]:
+    """Merge read-only YAML-seeded Projects with SQLite overrides and tombstones (ADR-0006)."""
+    effective: list[ProjectConfig] = []
+    seen_yaml: set[str] = set()
+    for base in yaml_projects:
+        seen_yaml.add(base.repo)
+        rec = db_records.get(base.repo)
+        if rec is None:
+            effective.append(base)
+        elif not rec.deleted:
+            effective.append(_project_config_from_record(rec))
+
+    for repo, rec in db_records.items():
+        if repo not in seen_yaml and not rec.deleted:
+            effective.append(_project_config_from_record(rec))
+
+    return effective
+
+
+def _project_config_from_record(rec: ProjectRecord) -> ProjectConfig:
+    return ProjectConfig(
+        repo=rec.repo,
+        enabled=rec.enabled,
+        clone_url=rec.clone_url,
+        docker_image=rec.docker_image,
+        check_commands=list(rec.check_commands),
+        cache_volumes=dict(rec.cache_volumes),
     )
 
 

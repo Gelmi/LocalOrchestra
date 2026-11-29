@@ -1,0 +1,138 @@
+<div class="md-card__header">
+  <div class="md-card__title-wrap">
+    <span class="material-symbols-outlined md-card__icon" aria-hidden="true">folder_managed</span>
+    <h2 class="md-card__title">Projects</h2>
+  </div>
+  <button
+    type="button"
+    class="md-btn md-btn--filled md-btn--sm"
+    onclick="window.openAddProjectModal()"
+  >
+    <span class="material-symbols-outlined" aria-hidden="true">add</span>
+    Add Project
+  </button>
+</div>
+{% if projects %}
+<div class="md-table-wrap">
+  <table class="md-table">
+    <thead>
+      <tr>
+        <th>Project</th>
+        <th>Status</th>
+        <th>Frontier</th>
+        <th>Active Runs</th>
+        <th>Runner Config</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for p in projects %}
+      <tr>
+        <td>
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <a href="{{ p.repo_url }}" target="_blank" rel="noopener noreferrer" class="md-mono">{{ p.repo }}</a>
+            <span class="md-chip md-chip--neutral">{{ p.origin }}</span>
+          </div>
+          {% if p.last_poll_error %}
+          <div class="md-project-error" title="{{ p.last_poll_error }}">
+            Poll error: {{ p.last_poll_error }}
+          </div>
+          {% endif %}
+        </td>
+        <td>
+          {% if p.enabled %}
+          <span class="md-chip md-chip--ok">
+            <span class="material-symbols-outlined" aria-hidden="true">check_circle</span>
+            Active
+          </span>
+          {% else %}
+          <span class="md-chip md-chip--warn">
+            <span class="material-symbols-outlined" aria-hidden="true">pause_circle</span>
+            Paused
+          </span>
+          {% endif %}
+        </td>
+        <td class="md-mono">{{ p.frontier_count }}</td>
+        <td class="md-mono">{{ p.active_runs }}</td>
+        <td>
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <span class="md-chip md-chip--neutral md-mono">image: {{ p.docker_image }}</span>
+            {% if p.check_commands %}
+            <span class="md-chip md-chip--neutral md-mono" title="{{ p.check_commands | join('; ') }}">
+              {{ p.check_commands | length }} check{{ '' if p.check_commands | length == 1 else 's' }}
+            </span>
+            {% endif %}
+            {% if p.cache_volumes %}
+            <span class="md-chip md-chip--neutral md-mono" title="{{ p.cache_volumes_text }}">
+              {{ p.cache_volumes | length }} cache{{ '' if p.cache_volumes | length == 1 else 's' }}
+            </span>
+            {% endif %}
+          </div>
+        </td>
+        <td>
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <button
+              type="button"
+              class="md-btn md-btn--tonal md-btn--sm"
+              hx-post="/controls/projects/toggle"
+              hx-vals='{"repo": {{ p.repo | tojson }}}'
+              hx-target="#projects-panel"
+              hx-swap="innerHTML"
+            >
+              {% if p.enabled %}
+              <span class="material-symbols-outlined" aria-hidden="true">pause</span>
+              Pause
+              {% else %}
+              <span class="material-symbols-outlined" aria-hidden="true">play_arrow</span>
+              Resume
+              {% endif %}
+            </button>
+            <button
+              type="button"
+              class="md-btn md-btn--outlined md-btn--sm"
+              data-repo="{{ p.repo }}"
+              data-enabled="{{ 'true' if p.enabled else 'false' }}"
+              data-docker-image="{{ p.docker_image_raw }}"
+              data-check-commands="{{ p.check_commands_text }}"
+              data-cache-volumes="{{ p.cache_volumes_text }}"
+              data-clone-url="{{ p.clone_url }}"
+              data-has-override="{{ 'true' if p.has_override else 'false' }}"
+              onclick="window.openEditProjectModal(this)"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">edit</span>
+              Edit
+            </button>
+            {% if p.active_runs > 0 %}
+            <button
+              type="button"
+              class="md-btn md-btn--outlined md-btn--sm"
+              disabled
+              title="Cannot remove while {{ p.active_runs }} active Run(s) are in progress"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">delete</span>
+              Remove
+            </button>
+            {% else %}
+            <button
+              type="button"
+              class="md-btn md-btn--outlined md-btn--sm"
+              hx-post="/controls/projects/remove"
+              hx-vals='{"repo": {{ p.repo | tojson }}}'
+              hx-target="#projects-panel"
+              hx-swap="innerHTML"
+              hx-confirm="Remove Project {{ p.repo }}? Historical Runs and Worker Node caches will be preserved."
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">delete</span>
+              Remove
+            </button>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p class="md-empty">No Projects registered yet.</p>
+{% endif %}

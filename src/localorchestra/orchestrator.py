@@ -22,12 +22,14 @@ from localorchestra.config import (
     ProviderConfig,
     WorkerNodeConfig,
     apply_provider_override,
+    resolve_effective_projects,
 )
 from localorchestra.db import Database
 from localorchestra.frontier import compute_frontier
 from localorchestra.models import (
     CiStatus,
     PrLifecycle,
+    ProjectRecord,
     ProviderOverride,
     PrStage,
     QuotaSnapshot,
@@ -45,6 +47,10 @@ from localorchestra.runner import Runner, RunnerResult
 from localorchestra.tracker import TicketTracker
 
 logger = logging.getLogger(__name__)
+
+
+class ProjectRemovalBlockedError(RuntimeError):
+    """Raised when attempting to remove a Project that still has active Runs."""
 
 
 @dataclass(frozen=True)
@@ -112,6 +118,134 @@ class Orchestrator:
         self.login_manager = LoginSessionManager(config, runners, adapters=providers)
         for pc in self.get_effective_provider_configs():
             self._sync_provider_adapter(pc)
+
+    def get_effective_projects(self, *, enabled_only: bool = False) -> list[ProjectConfig]:
+        """Return effective Projects merging read-only YAML with SQLite overrides/tombstones."""
+        projects = resolve_effective_projects(
+            self.config.projects, self.db.list_project_records()
+        )
+        if enabled_only:
+            return [p for p in projects if p.enabled]
+        return projects
+
+    def get_effective_project(self, repo: str) -> ProjectConfig | None:
+        """Return a single effective Project by `owner/repo`, or None if absent/deleted."""
+        return next((p for p in self.get_effective_projects() if p.repo == repo), None)
+
+    def list_available_github_repos(self, limit: int = 100) -> list[str]:
+        """Return accessible GitHub repositories excluding already-registered active Projects."""
+        active_repos = {p.repo for p in self.get_effective_projects()}
+        return [
+            repo
+            for repo in self.tracker.list_accessible_repos(limit=limit)
+            if repo not in active_repos
+        ]
+
+    def add_project(
+        self,
+        *,
+        repo: str,
+        enabled: bool = True,
+        clone_url: str | None = None,
+        docker_image: str | None = None,
+        check_commands: list[str] | None = None,
+        cache_volumes: dict[str, str] | None = None,
+    ) -> ProjectConfig:
+        """Validate GitHub access and persist a new (or resurrected) Project in SQLite."""
+        clean_repo = _normalize_repo_name(repo)
+        if self.get_effective_project(clean_repo) is not None:
+            raise ValueError(f"Project '{clean_repo}' is already registered")
+
+        self.tracker.validate_repo_access(clean_repo)
+
+        record = ProjectRecord(
+            repo=clean_repo,
+            enabled=enabled,
+            clone_url=_clean_optional(clone_url),
+            docker_image=_clean_optional(docker_image),
+            check_commands=[c.strip() for c in (check_commands or []) if c.strip()],
+            cache_volumes={k.strip(): v.strip() for k, v in (cache_volumes or {}).items() if k.strip()},
+            deleted=False,
+        )
+        self.db.upsert_project(record)
+        self.db.set_project_poll_error(clean_repo, None)
+        effective = self.get_effective_project(clean_repo)
+        assert effective is not None
+        return effective
+
+    def set_project_enabled(self, repo: str, enabled: bool) -> ProjectConfig:
+        """Pause or resume a Project by persisting its full record with updated `enabled` state."""
+        current = self.get_effective_project(repo)
+        if current is None:
+            raise KeyError(f"Unknown Project: {repo}")
+        self.db.upsert_project(
+            ProjectRecord(
+                repo=current.repo,
+                enabled=enabled,
+                clone_url=current.clone_url,
+                docker_image=current.docker_image,
+                check_commands=list(current.check_commands),
+                cache_volumes=dict(current.cache_volumes),
+                deleted=False,
+            )
+        )
+        effective = self.get_effective_project(repo)
+        assert effective is not None
+        return effective
+
+    def update_project(
+        self,
+        repo: str,
+        *,
+        enabled: bool,
+        clone_url: str | None = None,
+        docker_image: str | None = None,
+        check_commands: list[str] | None = None,
+        cache_volumes: dict[str, str] | None = None,
+    ) -> ProjectConfig:
+        """Update an existing Project's Runner configuration in SQLite without calling `gh`."""
+        current = self.get_effective_project(repo)
+        if current is None:
+            raise KeyError(f"Unknown Project: {repo}")
+        self.db.upsert_project(
+            ProjectRecord(
+                repo=current.repo,
+                enabled=enabled,
+                clone_url=_clean_optional(clone_url),
+                docker_image=_clean_optional(docker_image),
+                check_commands=[c.strip() for c in (check_commands or []) if c.strip()],
+                cache_volumes={k.strip(): v.strip() for k, v in (cache_volumes or {}).items() if k.strip()},
+                deleted=False,
+            )
+        )
+        effective = self.get_effective_project(current.repo)
+        assert effective is not None
+        return effective
+
+    def reset_project_override(self, repo: str) -> ProjectConfig:
+        """Remove a YAML-seeded Project's SQLite override and restore its read-only YAML config."""
+        base = next((p for p in self.config.projects if p.repo == repo), None)
+        if base is None:
+            raise KeyError(f"Project '{repo}' is not YAML-seeded")
+        self.db.delete_project_record(repo)
+        return base
+
+    def remove_project(self, repo: str) -> None:
+        """Remove a Project safely (blocking if Runs are active; tombstoning YAML-seeded entries)."""
+        current = self.get_effective_project(repo)
+        if current is None:
+            raise KeyError(f"Unknown Project: {repo}")
+        active_runs = self.db.count_active_runs_for_repo(repo)
+        if active_runs > 0:
+            raise ProjectRemovalBlockedError(
+                f"Cannot remove Project '{repo}' while {active_runs} active Run(s) are in progress"
+            )
+        is_yaml = any(p.repo == repo for p in self.config.projects)
+        if is_yaml:
+            self.db.upsert_project(ProjectRecord(repo=repo, enabled=False, deleted=True))
+        else:
+            self.db.delete_project_record(repo)
+        self.db.set_project_poll_error(repo, None)
 
     def get_effective_provider_config(self, provider_name: str) -> ProviderConfig | None:
         """Return ProviderConfig with any SQLite operational override applied."""
@@ -201,7 +335,7 @@ class Orchestrator:
     def reconcile_pr_lifecycles(self) -> int:
         """Transition any merged or closed PR lifecycles out of the active Queue."""
         reconciled = 0
-        for project in self.config.projects:
+        for project in self.get_effective_projects(enabled_only=True):
             for lifecycle in self.db.get_open_pr_lifecycles(project.repo):
                 try:
                     state = self.tracker.get_pr_state(project.repo, lifecycle.pr_number)
@@ -682,17 +816,25 @@ class Orchestrator:
         """Gather active PR lifecycles and Frontier tickets across all repos fairly."""
         prepared: list[_PreparedRun] = []
 
-        # 1. Active PR lifecycles across all repositories
-        for project in self.config.projects:
+        active_projects = self.get_effective_projects(enabled_only=True)
+
+        # 1. Active PR lifecycles across all enabled Projects
+        for project in active_projects:
             for lifecycle in self.db.get_active_pr_lifecycles(project.repo):
                 item = self._prepare_pr_lifecycle(project, lifecycle)
                 if item is not None:
                     prepared.append(item)
 
-        # 2. Compute Frontier for every repository and interleave round-robin for fairness
+        # 2. Compute Frontier for every enabled Project and interleave round-robin for fairness
         per_repo_tickets: list[list[tuple[ProjectConfig, Ticket]]] = []
-        for project in self.config.projects:
-            frontier = compute_frontier(self.tracker, self.db, project.repo)
+        for project in active_projects:
+            try:
+                frontier = compute_frontier(self.tracker, self.db, project.repo)
+            except Exception as exc:
+                logger.warning("Failed to poll Frontier for %s: %s", project.repo, exc)
+                self.db.set_project_poll_error(project.repo, str(exc))
+                continue
+            self.db.set_project_poll_error(project.repo, None)
             logger.info("Frontier for %s: %d ticket(s)", project.repo, len(frontier))
             per_repo_tickets.append([(project, t) for t in frontier])
 
@@ -1294,3 +1436,18 @@ def _slugify(text: str, max_len: int = 40) -> str:
     slug = "".join(c if c.isalnum() or c == "-" else "-" for c in slug)
     slug = "-".join(part for part in slug.split("-") if part)
     return slug[:max_len].rstrip("-")
+
+
+def _normalize_repo_name(repo: str) -> str:
+    clean = repo.strip().strip("/")
+    parts = clean.split("/")
+    if len(parts) != 2 or not parts[0] or not parts[1] or any(any(ch.isspace() for ch in p) for p in parts):
+        raise ValueError("Project repo must be in 'owner/repo' format")
+    return f"{parts[0]}/{parts[1]}"
+
+
+def _clean_optional(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None

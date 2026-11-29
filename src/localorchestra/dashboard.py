@@ -21,9 +21,21 @@ from localorchestra.auth_login import (
     LoginNodeUnavailableError,
     LoginSessionManager,
 )
-from localorchestra.config import OrchestratorConfig, apply_provider_override
+from localorchestra.config import (
+    OrchestratorConfig,
+    ProjectConfig,
+    apply_provider_override,
+    resolve_effective_projects,
+)
 from localorchestra.db import Database
-from localorchestra.models import NodeTelemetry, ProviderOverride, PrStage, QuotaSnapshot, Run, RunStatus
+from localorchestra.models import (
+    NodeTelemetry,
+    ProviderOverride,
+    PrStage,
+    QuotaSnapshot,
+    Run,
+    RunStatus,
+)
 from localorchestra.provider import build_provider_adapters
 from localorchestra.runner import Runner
 
@@ -95,6 +107,11 @@ def create_dashboard_app(
     def _controls_context() -> dict:
         return {"paused": db.is_paused()}
 
+    def _effective_projects() -> list[ProjectConfig]:
+        if orchestrator is not None:
+            return orchestrator.get_effective_projects()
+        return resolve_effective_projects(config.projects, db.list_project_records())
+
     def _queue_context() -> dict:
         cached = db.get_cached_tickets_by_repo()
         lifecycles = db.list_all_pr_lifecycles()
@@ -109,7 +126,7 @@ def create_dashboard_app(
         blocked: list[dict] = []
         active: list[dict] = []
 
-        for project in config.projects:
+        for project in _effective_projects():
             for ticket in cached.get(project.repo, []):
                 entry = {
                     "repo": project.repo,
@@ -242,6 +259,63 @@ def create_dashboard_app(
             )
         return {"providers": providers}
 
+    def _projects_context() -> dict:
+        yaml_by_repo = {p.repo: p for p in config.projects}
+        db_records = db.list_project_records()
+        poll_errors = db.list_project_poll_errors()
+        cached = db.get_cached_tickets_by_repo()
+        lifecycles = db.list_all_pr_lifecycles()
+        open_lifecycle_keys = {
+            (lc.repo, lc.ticket_number)
+            for lc in lifecycles
+            if lc.stage not in (PrStage.MERGED, PrStage.CLOSED)
+        }
+
+        items: list[dict] = []
+        for project in _effective_projects():
+            is_yaml = project.repo in yaml_by_repo
+            has_db = project.repo in db_records
+            if is_yaml and has_db:
+                origin = "Override"
+            elif is_yaml:
+                origin = "YAML"
+            else:
+                origin = "Custom"
+
+            frontier_count = sum(
+                1
+                for ticket in cached.get(project.repo, [])
+                if not db.has_active_run(project.repo, ticket.number)
+                and not db.is_claimed(project.repo, ticket.number)
+                and ticket.open_blockers == 0
+                and ticket.assignee is None
+                and (project.repo, ticket.number) not in open_lifecycle_keys
+            )
+            cache_lines = "\n".join(
+                f"{name}={path}" for name, path in project.cache_volumes.items()
+            )
+            items.append(
+                {
+                    "repo": project.repo,
+                    "repo_url": f"https://github.com/{project.repo}",
+                    "enabled": project.enabled,
+                    "origin": origin,
+                    "is_yaml_seeded": is_yaml,
+                    "has_override": is_yaml and has_db,
+                    "frontier_count": frontier_count,
+                    "active_runs": db.count_active_runs_for_repo(project.repo),
+                    "last_poll_error": poll_errors.get(project.repo),
+                    "docker_image": project.docker_image or "default",
+                    "docker_image_raw": project.docker_image or "",
+                    "clone_url": project.clone_url or "",
+                    "check_commands": list(project.check_commands),
+                    "check_commands_text": "\n".join(project.check_commands),
+                    "cache_volumes": dict(project.cache_volumes),
+                    "cache_volumes_text": cache_lines,
+                }
+            )
+        return {"projects": items}
+
     def _runs_context() -> dict:
         return {"runs": [_format_run(r) for r in db.list_recent_runs()]}
 
@@ -266,6 +340,7 @@ def create_dashboard_app(
     def index(request: Request) -> HTMLResponse:
         ctx = {
             "request": request,
+            "active_nav": "overview",
             **_controls_context(),
             **_queue_context(),
             **_nodes_context(),
@@ -273,6 +348,20 @@ def create_dashboard_app(
             **_runs_context(),
         }
         return templates.TemplateResponse(request, "index.html", ctx)
+
+    @app.get("/projects", response_class=HTMLResponse)
+    def projects_page(request: Request) -> HTMLResponse:
+        ctx = {
+            "request": request,
+            "active_nav": "projects",
+            **_controls_context(),
+            **_projects_context(),
+        }
+        return templates.TemplateResponse(request, "projects.html", ctx)
+
+    @app.get("/partials/projects", response_class=HTMLResponse)
+    def partial_projects(request: Request) -> HTMLResponse:
+        return templates.TemplateResponse(request, "_projects.html", {"request": request, **_projects_context()})
 
     @app.get("/partials/queue", response_class=HTMLResponse)
     def partial_queue(request: Request) -> HTMLResponse:
@@ -411,6 +500,108 @@ def create_dashboard_app(
             raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
         orchestrator.requeue_ticket(repo, ticket_number)
         return templates.TemplateResponse(request, "_queue.html", {"request": request, **_queue_context()})
+
+    # -- Project management controls (ADR-0006, #35-#39) ----------------------
+
+    @app.get("/controls/projects/github-repos")
+    def list_github_repos() -> dict[str, list[str]]:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        try:
+            repos = orchestrator.list_available_github_repos()
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return {"repos": repos}
+
+    @app.post("/controls/projects", response_class=HTMLResponse)
+    def create_project(
+        request: Request,
+        repo: str = Form(...),
+        enabled: bool = Form(False),
+        docker_image: str = Form(""),
+        check_commands: str = Form(""),
+        cache_volumes: str = Form(""),
+        clone_url: str = Form(""),
+    ) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        try:
+            parsed_checks = _parse_check_commands(check_commands)
+            parsed_caches = _parse_cache_volumes(cache_volumes)
+            orchestrator.add_project(
+                repo=repo,
+                enabled=enabled,
+                clone_url=clone_url,
+                docker_image=docker_image,
+                check_commands=parsed_checks,
+                cache_volumes=parsed_caches,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return templates.TemplateResponse(request, "_projects.html", {"request": request, **_projects_context()})
+
+    @app.post("/controls/projects/toggle", response_class=HTMLResponse)
+    def toggle_project_enabled(request: Request, repo: str = Form(...)) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        current = orchestrator.get_effective_project(repo)
+        if current is None:
+            raise HTTPException(status_code=404, detail=f"Project '{repo}' not found")
+        orchestrator.set_project_enabled(repo, not current.enabled)
+        return templates.TemplateResponse(request, "_projects.html", {"request": request, **_projects_context()})
+
+    @app.post("/controls/projects/edit", response_class=HTMLResponse)
+    def edit_project(
+        request: Request,
+        repo: str = Form(...),
+        enabled: bool = Form(False),
+        docker_image: str = Form(""),
+        check_commands: str = Form(""),
+        cache_volumes: str = Form(""),
+        clone_url: str = Form(""),
+    ) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        try:
+            parsed_checks = _parse_check_commands(check_commands)
+            parsed_caches = _parse_cache_volumes(cache_volumes)
+            orchestrator.update_project(
+                repo,
+                enabled=enabled,
+                clone_url=clone_url,
+                docker_image=docker_image,
+                check_commands=parsed_checks,
+                cache_volumes=parsed_caches,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return templates.TemplateResponse(request, "_projects.html", {"request": request, **_projects_context()})
+
+    @app.post("/controls/projects/reset", response_class=HTMLResponse)
+    def reset_project_override(request: Request, repo: str = Form(...)) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        try:
+            orchestrator.reset_project_override(repo)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return templates.TemplateResponse(request, "_projects.html", {"request": request, **_projects_context()})
+
+    @app.post("/controls/projects/remove", response_class=HTMLResponse)
+    def remove_project(request: Request, repo: str = Form(...)) -> HTMLResponse:
+        if orchestrator is None:
+            raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
+        from localorchestra.orchestrator import ProjectRemovalBlockedError
+
+        try:
+            orchestrator.remove_project(repo)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ProjectRemovalBlockedError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return templates.TemplateResponse(request, "_projects.html", {"request": request, **_projects_context()})
 
     @app.post("/controls/providers/{provider_name}/login/callback")
     def forward_provider_login_callback(
@@ -635,3 +826,28 @@ def _read_run_log(log_dir: str, run_id: str, max_bytes: int = 128_000) -> str:
     if len(data) > max_bytes:
         return "... (truncated)\n" + data[-max_bytes:]
     return data
+
+
+def _parse_check_commands(raw: str) -> list[str]:
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def _parse_cache_volumes(raw: str) -> dict[str, str]:
+    volumes: dict[str, str] = {}
+    for idx, line in enumerate(raw.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if "=" not in stripped:
+            raise ValueError(
+                f"Invalid cache_volumes entry on line {idx}: expected 'cache_name=/container/path'"
+            )
+        name, path = stripped.split("=", 1)
+        name = name.strip()
+        path = path.strip()
+        if not name or not path or not path.startswith("/"):
+            raise ValueError(
+                f"Invalid cache_volumes entry on line {idx}: cache name and absolute container path required"
+            )
+        volumes[name] = path
+    return volumes

@@ -978,3 +978,97 @@ a:hover {
   gap: 8px;
   align-items: center;
 }
+
+.md-top-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 16px;
+}
+
+.md-top-nav__link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 14px;
+  border-radius: var(--md-sys-shape-corner-full);
+  color: var(--md-sys-color-on-surface-variant);
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-standard);
+}
+
+.md-top-nav__link:hover {
+  background-color: var(--md-sys-state-hover-tint);
+  color: var(--md-sys-color-on-surface);
+  text-decoration: none;
+}
+
+.md-top-nav__link--active {
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.md-top-nav__link--active:hover {
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.md-textarea {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--md-sys-color-outline);
+  background-color: var(--md-sys-color-surface-container-low);
+  color: var(--md-sys-color-on-surface);
+  font-family: var(--md-sys-typescale-mono);
+  font-size: 0.8125rem;
+  resize: vertical;
+  min-height: 72px;
+}
+
+.md-project-error {
+  margin-top: 4px;
+  font-size: 0.75rem;
+  color: var(--md-sys-color-error);
+  word-break: break-word;
+}
+
+.md-picker-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface-container-low);
+}
+
+.md-picker-list {
+  max-height: 160px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.md-picker-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--md-sys-color-on-surface);
+  font-family: var(--md-sys-typescale-mono);
+  font-size: 0.8125rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.md-picker-item:hover {
+  background-color: var(--md-sys-state-hover-tint);
+  border-color: var(--md-sys-color-outline-variant);
+}

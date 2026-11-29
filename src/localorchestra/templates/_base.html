@@ -38,6 +38,16 @@
         <h1 class="md-top-app-bar__title">{% block app_bar_title %}LocalOrchestra{% endblock %}</h1>
         <span class="md-top-app-bar__subtitle">{% block app_bar_subtitle %}Live Observability{% endblock %}</span>
       </div>
+      <nav class="md-top-nav" aria-label="Primary">
+        <a href="/" class="md-top-nav__link{% if active_nav == 'overview' %} md-top-nav__link--active{% endif %}">
+          <span class="material-symbols-outlined" aria-hidden="true">dashboard</span>
+          Overview
+        </a>
+        <a href="/projects" class="md-top-nav__link{% if active_nav == 'projects' %} md-top-nav__link--active{% endif %}">
+          <span class="material-symbols-outlined" aria-hidden="true">folder_managed</span>
+          Projects
+        </a>
+      </nav>
     </div>
     <div class="md-top-app-bar__actions">
       {% block app_bar_actions %}{% endblock %}

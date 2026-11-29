@@ -1,0 +1,291 @@
+{% extends "_base.html" %}
+{% block title %}Projects — LocalOrchestra Dashboard{% endblock %}
+{% block app_bar_subtitle %}Project Management{% endblock %}
+{% block app_bar_actions %}
+  {% include "_controls.html" %}
+{% endblock %}
+{% block body %}
+  <section class="md-card" id="projects-panel" hx-get="/partials/projects" hx-trigger="every 5s" hx-swap="innerHTML">
+    {% include "_projects.html" %}
+  </section>
+
+  <dialog id="project-modal" class="md-dialog" aria-labelledby="project-modal-title">
+    <form id="project-form" method="post" class="md-dialog__content">
+      <div class="md-dialog__header">
+        <h3 id="project-modal-title" class="md-dialog__title">Add Project</h3>
+        <button type="button" class="md-icon-btn md-icon-btn--sm" onclick="window.closeProjectModal()" aria-label="Close">
+          <span class="material-symbols-outlined" aria-hidden="true">close</span>
+        </button>
+      </div>
+      <div class="md-form-grid">
+        <label class="md-field">
+          <span class="md-field__label">Repository (owner/repo)</span>
+          <div class="md-callback-row">
+            <input
+              type="text"
+              id="proj-repo"
+              name="repo"
+              class="md-input"
+              style="flex: 1;"
+              placeholder="e.g. Gelmi/LocalOrchestra"
+              required
+            >
+            <button
+              type="button"
+              id="proj-load-gh-btn"
+              class="md-btn md-btn--tonal md-btn--sm"
+              onclick="window.loadGitHubRepos()"
+            >
+              Load from GitHub
+            </button>
+          </div>
+        </label>
+        <div id="proj-gh-picker" class="md-picker-panel" hidden>
+          <input
+            type="text"
+            id="proj-gh-filter"
+            class="md-input"
+            placeholder="Filter GitHub repositories..."
+            oninput="window.filterGitHubRepos()"
+          >
+          <div id="proj-gh-status" class="md-muted" style="font-size: 0.75rem;"></div>
+          <div id="proj-gh-list" class="md-picker-list"></div>
+        </div>
+        <label class="md-checkbox-row">
+          <input type="checkbox" id="proj-enabled" name="enabled" value="true" checked>
+          <span>Enabled (poll Frontier and dispatch Runs)</span>
+        </label>
+        <label class="md-field">
+          <span class="md-field__label">Docker Image (blank = universal default)</span>
+          <input type="text" id="proj-docker-image" name="docker_image" class="md-input" placeholder="e.g. localorchestra-runner:latest">
+        </label>
+        <label class="md-field">
+          <span class="md-field__label">Check Commands (one per line)</span>
+          <textarea id="proj-check-commands" name="check_commands" class="md-textarea" placeholder="uv run pytest&#10;uv run ruff check"></textarea>
+        </label>
+        <label class="md-field">
+          <span class="md-field__label">Cache Volumes (one cache_name=/container/path per line)</span>
+          <textarea id="proj-cache-volumes" name="cache_volumes" class="md-textarea" placeholder="uv-cache=/home/runner/.cache/uv"></textarea>
+        </label>
+        <label class="md-field">
+          <span class="md-field__label">Clone URL (blank = GitHub default)</span>
+          <input type="text" id="proj-clone-url" name="clone_url" class="md-input" placeholder="https://github.com/owner/repo.git">
+        </label>
+        <div id="project-form-error" class="md-form-error" hidden></div>
+      </div>
+      <div class="md-dialog__actions">
+        <button type="button" id="proj-reset-btn" class="md-btn md-btn--outlined md-btn--sm" onclick="window.resetProjectOverride()" hidden>
+          Reset to YAML default
+        </button>
+        <div class="md-dialog__actions-right">
+          <button type="button" class="md-btn md-btn--outlined md-btn--sm" onclick="window.closeProjectModal()">Cancel</button>
+          <button type="submit" id="proj-submit-btn" class="md-btn md-btn--filled md-btn--sm">Save</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <script>
+    (function () {
+      var modal = document.getElementById("project-modal");
+      var form = document.getElementById("project-form");
+      var titleEl = document.getElementById("project-modal-title");
+      var repoEl = document.getElementById("proj-repo");
+      var loadGhBtn = document.getElementById("proj-load-gh-btn");
+      var pickerPanel = document.getElementById("proj-gh-picker");
+      var filterEl = document.getElementById("proj-gh-filter");
+      var pickerStatus = document.getElementById("proj-gh-status");
+      var pickerList = document.getElementById("proj-gh-list");
+      var enabledEl = document.getElementById("proj-enabled");
+      var dockerImageEl = document.getElementById("proj-docker-image");
+      var checkCommandsEl = document.getElementById("proj-check-commands");
+      var cacheVolumesEl = document.getElementById("proj-cache-volumes");
+      var cloneUrlEl = document.getElementById("proj-clone-url");
+      var resetBtn = document.getElementById("proj-reset-btn");
+      var submitBtn = document.getElementById("proj-submit-btn");
+      var errEl = document.getElementById("project-form-error");
+
+      var modalMode = "add";
+      var activeRepo = "";
+      var loadedRepos = [];
+
+      function showErr(msg) {
+        errEl.textContent = msg;
+        errEl.hidden = !msg;
+      }
+
+      function swapProjectsPanel(html) {
+        var panel = document.getElementById("projects-panel");
+        if (panel) {
+          panel.innerHTML = html;
+          if (window.htmx) window.htmx.process(panel);
+        }
+      }
+
+      function renderPickerList() {
+        var query = (filterEl.value || "").trim().toLowerCase();
+        var filtered = loadedRepos.filter(function (r) {
+          return !query || r.toLowerCase().indexOf(query) !== -1;
+        });
+        pickerList.innerHTML = "";
+        if (!filtered.length) {
+          pickerStatus.textContent = loadedRepos.length
+            ? "No matching repositories."
+            : "No unregistered GitHub repositories found.";
+          return;
+        }
+        pickerStatus.textContent = filtered.length + " available repository(ies). Click one to select:";
+        filtered.forEach(function (repo) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "md-picker-item";
+          btn.textContent = repo;
+          btn.onclick = function () {
+            repoEl.value = repo;
+            pickerPanel.hidden = true;
+          };
+          pickerList.appendChild(btn);
+        });
+      }
+
+      window.filterGitHubRepos = renderPickerList;
+
+      window.loadGitHubRepos = function () {
+        showErr("");
+        pickerPanel.hidden = false;
+        pickerList.innerHTML = "";
+        pickerStatus.textContent = "Loading repositories via gh...";
+        loadGhBtn.disabled = true;
+        fetch("/controls/projects/github-repos")
+          .then(function (resp) {
+            return resp.json().catch(function () { return {}; }).then(function (d) {
+              if (!resp.ok) throw new Error(d.detail || ("HTTP " + resp.status));
+              return d;
+            });
+          })
+          .then(function (data) {
+            loadedRepos = Array.isArray(data.repos) ? data.repos : [];
+            filterEl.value = "";
+            renderPickerList();
+          })
+          .catch(function (err) {
+            pickerStatus.textContent = "";
+            showErr(err.message || "Failed to load GitHub repositories");
+          })
+          .finally(function () {
+            loadGhBtn.disabled = false;
+          });
+      };
+
+      window.openAddProjectModal = function () {
+        modalMode = "add";
+        activeRepo = "";
+        titleEl.textContent = "Add Project";
+        repoEl.value = "";
+        repoEl.readOnly = false;
+        loadGhBtn.hidden = false;
+        pickerPanel.hidden = true;
+        enabledEl.checked = true;
+        dockerImageEl.value = "";
+        checkCommandsEl.value = "";
+        cacheVolumesEl.value = "";
+        cloneUrlEl.value = "";
+        resetBtn.hidden = true;
+        submitBtn.textContent = "Add Project";
+        showErr("");
+        modal.showModal();
+      };
+
+      window.openEditProjectModal = function (btn) {
+        modalMode = "edit";
+        activeRepo = btn.dataset.repo || "";
+        titleEl.textContent = "Edit " + activeRepo;
+        repoEl.value = activeRepo;
+        repoEl.readOnly = true;
+        loadGhBtn.hidden = true;
+        pickerPanel.hidden = true;
+        enabledEl.checked = btn.dataset.enabled === "true";
+        dockerImageEl.value = btn.dataset.dockerImage || "";
+        checkCommandsEl.value = btn.dataset.checkCommands || "";
+        cacheVolumesEl.value = btn.dataset.cacheVolumes || "";
+        cloneUrlEl.value = btn.dataset.cloneUrl || "";
+        resetBtn.hidden = btn.dataset.hasOverride !== "true";
+        submitBtn.textContent = "Save";
+        showErr("");
+        modal.showModal();
+      };
+
+      window.resetProjectOverride = function () {
+        if (!activeRepo) return;
+        showErr("");
+        var body = new URLSearchParams();
+        body.set("repo", activeRepo);
+        fetch("/controls/projects/reset", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString()
+        })
+          .then(function (resp) {
+            if (!resp.ok) {
+              return resp.json().catch(function () { return {}; }).then(function (d) {
+                throw new Error(d.detail || ("HTTP " + resp.status));
+              });
+            }
+            return resp.text();
+          })
+          .then(function (html) {
+            swapProjectsPanel(html);
+            window.closeProjectModal();
+          })
+          .catch(function (err) {
+            showErr(err.message || "Failed to reset Project configuration");
+          });
+      };
+
+      window.closeProjectModal = function () {
+        if (modal.open) modal.close();
+      };
+
+      form.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        showErr("");
+        var body = new URLSearchParams();
+        body.set("repo", repoEl.value);
+        if (enabledEl.checked) body.set("enabled", "true");
+        body.set("docker_image", dockerImageEl.value);
+        body.set("check_commands", checkCommandsEl.value);
+        body.set("cache_volumes", cacheVolumesEl.value);
+        body.set("clone_url", cloneUrlEl.value);
+
+        var url = modalMode === "edit"
+          ? "/controls/projects/edit"
+          : "/controls/projects";
+
+        submitBtn.disabled = true;
+        fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: body.toString()
+        })
+          .then(function (resp) {
+            if (!resp.ok) {
+              return resp.json().catch(function () { return {}; }).then(function (d) {
+                throw new Error(d.detail || ("HTTP " + resp.status));
+              });
+            }
+            return resp.text();
+          })
+          .then(function (html) {
+            swapProjectsPanel(html);
+            window.closeProjectModal();
+          })
+          .catch(function (err) {
+            showErr(err.message || "Failed to save Project");
+          })
+          .finally(function () {
+            submitBtn.disabled = false;
+          });
+      });
+    })();
+  </script>
+{% endblock %}
