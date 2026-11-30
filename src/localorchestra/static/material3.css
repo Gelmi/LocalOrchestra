@@ -339,6 +339,13 @@ a:hover {
   min-width: 0;
 }
 
+.md-card__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .md-card__icon {
   color: var(--md-sys-color-primary);
   font-size: 22px;
@@ -540,6 +547,16 @@ a:hover {
 }
 
 .md-btn--outlined:hover {
+  background-color: var(--md-sys-state-primary-hover);
+  text-decoration: none;
+}
+
+.md-btn--text {
+  background-color: transparent;
+  color: var(--md-sys-color-primary);
+}
+
+.md-btn--text:hover {
   background-color: var(--md-sys-state-primary-hover);
   text-decoration: none;
 }
@@ -809,7 +826,7 @@ a:hover {
   text-align: center;
 }
 
-.md-empty-state .material-symbols-outlined {
+.md-empty-state > .material-symbols-outlined {
   font-size: 32px;
   opacity: 0.65;
 }

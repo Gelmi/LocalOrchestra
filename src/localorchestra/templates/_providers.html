@@ -1,19 +1,32 @@
+{% set providers_view_qs = '?view=overview' if providers_overview else '' %}
 <div class="md-card__header">
   <div class="md-card__title-wrap">
     <span class="material-symbols-outlined md-card__icon" aria-hidden="true">model_training</span>
     <h2 class="md-card__title">Providers &amp; Quotas</h2>
   </div>
-  <button
-    type="button"
-    class="md-btn md-btn--outlined md-btn--sm"
-    hx-post="/controls/providers/refresh-all-quotas"
-    hx-target="#providers-panel"
-    hx-swap="innerHTML"
-    title="Refresh Quota Snapshots for all enabled Providers"
-  >
-    <span class="material-symbols-outlined md-spin-on-load" aria-hidden="true">refresh</span>
-    Refresh All
-  </button>
+  <div class="md-card__actions">
+    {% if providers_overview %}
+    <a
+      href="/providers"
+      class="md-btn md-btn--text md-btn--sm"
+      title="Manage Providers and Provider Auth"
+    >
+      <span class="material-symbols-outlined" aria-hidden="true">tune</span>
+      Manage
+    </a>
+    {% endif %}
+    <button
+      type="button"
+      class="md-btn md-btn--outlined md-btn--sm"
+      hx-post="/controls/providers/refresh-all-quotas{{ providers_view_qs }}"
+      hx-target="#providers-panel"
+      hx-swap="innerHTML"
+      title="Refresh Quota Snapshots for all enabled Providers"
+    >
+      <span class="material-symbols-outlined md-spin-on-load" aria-hidden="true">refresh</span>
+      Refresh All
+    </button>
+  </div>
 </div>
 {% if providers %}
 <div class="md-provider-list">
@@ -77,70 +90,72 @@
             <button
               type="button"
               class="md-btn md-btn--tonal md-btn--sm"
-              hx-post="/controls/providers/{{ p.name }}/clear-cooldown"
+              hx-post="/controls/providers/{{ p.name }}/clear-cooldown{{ providers_view_qs }}"
               hx-target="#providers-panel"
               hx-swap="innerHTML"
             >
               Clear
             </button>
           {% endif %}
-          {% if p.auth_authenticated and p.auth_total_nodes > 1 %}
+          {% if not providers_overview %}
+            {% if p.auth_authenticated and p.auth_total_nodes > 1 %}
+              <button
+                type="button"
+                class="md-btn md-btn--outlined md-btn--sm"
+                hx-post="/controls/providers/{{ p.name }}/sync"
+                hx-target="#providers-panel"
+                hx-swap="innerHTML"
+                title="Sync Provider Auth across all reachable Worker Nodes"
+              >
+                <span class="material-symbols-outlined md-spin-on-load" aria-hidden="true">sync</span>
+                Sync
+              </button>
+            {% endif %}
+            {% if p.auth_authenticated %}
+              <button
+                type="button"
+                class="md-btn md-btn--outlined md-btn--sm"
+                hx-post="/controls/providers/{{ p.name }}/disconnect"
+                hx-target="#providers-panel"
+                hx-swap="innerHTML"
+                hx-confirm="Disconnect Provider Auth for {{ p.name }} across all Worker Nodes?"
+                title="Disconnect Provider Auth across all Worker Nodes"
+              >
+                <span class="material-symbols-outlined" aria-hidden="true">logout</span>
+                Disconnect
+              </button>
+            {% endif %}
+            <button
+              type="button"
+              class="md-btn md-btn--tonal md-btn--sm"
+              data-provider="{{ p.name }}"
+              onclick="window.openProviderAuthModal(this.dataset.provider)"
+              title="Authenticate {{ p.name }} via embedded Web Terminal"
+            >
+              <span class="material-symbols-outlined" aria-hidden="true">key</span>
+              Authenticate
+            </button>
             <button
               type="button"
               class="md-btn md-btn--outlined md-btn--sm"
-              hx-post="/controls/providers/{{ p.name }}/sync"
-              hx-target="#providers-panel"
-              hx-swap="innerHTML"
-              title="Sync Provider Auth across all reachable Worker Nodes"
+              data-provider="{{ p.name }}"
+              data-enabled="{{ 'true' if p.enabled else 'false' }}"
+              data-model="{{ p.model_raw }}"
+              data-effort="{{ p.effort }}"
+              data-max-concurrent="{{ p.max_concurrent }}"
+              data-has-override="{{ 'true' if p.has_override else 'false' }}"
+              onclick="window.openProviderConfigModal(this)"
+              title="Configure operational settings for {{ p.name }}"
             >
-              <span class="material-symbols-outlined md-spin-on-load" aria-hidden="true">sync</span>
-              Sync
+              <span class="material-symbols-outlined" aria-hidden="true">tune</span>
+              Configure
             </button>
           {% endif %}
-          {% if p.auth_authenticated %}
-            <button
-              type="button"
-              class="md-btn md-btn--outlined md-btn--sm"
-              hx-post="/controls/providers/{{ p.name }}/disconnect"
-              hx-target="#providers-panel"
-              hx-swap="innerHTML"
-              hx-confirm="Disconnect Provider Auth for {{ p.name }} across all Worker Nodes?"
-              title="Disconnect Provider Auth across all Worker Nodes"
-            >
-              <span class="material-symbols-outlined" aria-hidden="true">logout</span>
-              Disconnect
-            </button>
-          {% endif %}
-          <button
-            type="button"
-            class="md-btn md-btn--tonal md-btn--sm"
-            data-provider="{{ p.name }}"
-            onclick="window.openProviderAuthModal(this.dataset.provider)"
-            title="Authenticate {{ p.name }} via embedded Web Terminal"
-          >
-            <span class="material-symbols-outlined" aria-hidden="true">key</span>
-            Authenticate
-          </button>
-          <button
-            type="button"
-            class="md-btn md-btn--outlined md-btn--sm"
-            data-provider="{{ p.name }}"
-            data-enabled="{{ 'true' if p.enabled else 'false' }}"
-            data-model="{{ p.model_raw }}"
-            data-effort="{{ p.effort }}"
-            data-max-concurrent="{{ p.max_concurrent }}"
-            data-has-override="{{ 'true' if p.has_override else 'false' }}"
-            onclick="window.openProviderConfigModal(this)"
-            title="Configure operational settings for {{ p.name }}"
-          >
-            <span class="material-symbols-outlined" aria-hidden="true">tune</span>
-            Configure
-          </button>
           {% if p.enabled %}
             <button
               type="button"
               class="md-icon-btn md-icon-btn--sm"
-              hx-post="/controls/providers/{{ p.name }}/refresh-quota"
+              hx-post="/controls/providers/{{ p.name }}/refresh-quota{{ providers_view_qs }}"
               hx-target="#providers-panel"
               hx-swap="innerHTML"
               aria-label="Refresh quota for {{ p.name }}"
@@ -211,6 +226,14 @@
 {% else %}
 <div class="md-empty-state">
   <span class="material-symbols-outlined" aria-hidden="true">model_training</span>
+  {% if providers_overview %}
+  <p>No enabled, authenticated Providers yet.</p>
+  <a href="/providers" class="md-btn md-btn--filled md-btn--sm">
+    <span class="material-symbols-outlined" aria-hidden="true">tune</span>
+    Configure Providers
+  </a>
+  {% else %}
   <p>No Providers configured.</p>
+  {% endif %}
 </div>
 {% endif %}

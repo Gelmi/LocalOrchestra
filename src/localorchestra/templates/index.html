@@ -7,7 +7,7 @@
     <section class="md-card" id="nodes-panel" hx-get="/partials/nodes" hx-trigger="every 5s" hx-swap="innerHTML">
       {% include "_nodes.html" %}
     </section>
-    <section class="md-card" id="providers-panel" hx-get="/partials/providers" hx-trigger="every 5s" hx-swap="innerHTML">
+    <section class="md-card" id="providers-panel" hx-get="/partials/providers?view=overview" hx-trigger="every 5s" hx-swap="innerHTML">
       {% include "_providers.html" %}
     </section>
   </div>
@@ -17,6 +17,4 @@
   <section class="md-card" id="runs-panel" hx-get="/partials/runs" hx-trigger="every 5s" hx-swap="innerHTML">
     {% include "_runs.html" %}
   </section>
-
-  {% include "_provider_modals.html" %}
 {% endblock %}
