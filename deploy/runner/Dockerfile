@@ -20,16 +20,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --no-cache-dir uv \
     && rm -rf /var/lib/apt/lists/*
 
-# Optional: mount or copy the `agy` CLI binary into /home/runner/.local/bin/agy,
-# or pass AGY_INSTALL_URL at image build time to install it into the image.
-ARG AGY_INSTALL_URL=""
+# Install `agy` via the official Antigravity CLI installer by default.
+# Override with `--build-arg AGY_INSTALL_URL=""` to skip, or pass a custom script/binary URL.
+ARG AGY_INSTALL_URL="https://antigravity.google/cli/install.sh"
 RUN useradd --create-home --uid 1000 --shell /bin/bash runner \
     && mkdir -p /workspace /run /home/runner/.local/bin /home/runner/.cache/uv \
        /home/runner/.local/share/pnpm/store /home/runner/.gemini \
        /home/runner/.codex /home/runner/.local/share/opencode \
-    && if [ -n "$AGY_INSTALL_URL" ]; then \
-         curl -fsSL "$AGY_INSTALL_URL" -o /home/runner/.local/bin/agy && chmod +x /home/runner/.local/bin/agy; \
-       fi \
     && chown -R runner:runner /workspace /run /home/runner
 
 ENV HOME=/home/runner \
@@ -37,5 +34,12 @@ ENV HOME=/home/runner \
 
 USER runner
 WORKDIR /workspace
+
+RUN if [ -n "$AGY_INSTALL_URL" ]; then \
+      case "$AGY_INSTALL_URL" in \
+        *.sh) curl -fsSL "$AGY_INSTALL_URL" | bash ;; \
+        *) curl -fsSL "$AGY_INSTALL_URL" -o /home/runner/.local/bin/agy && chmod +x /home/runner/.local/bin/agy ;; \
+      esac; \
+    fi
 
 CMD ["sh", "-lc", "echo 'LocalOrchestra runner ready'"]

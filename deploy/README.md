@@ -27,7 +27,7 @@ pveam download local "$TEMPLATE"
 pct create "$CTID" "local:vztmpl/${TEMPLATE}" \
   --hostname "$HOSTNAME" \
   --cores 4 \
-  --memory 8192 \
+  --memory 4096 \
   --swap 2048 \
   --rootfs "${STORAGE}:32" \
   --net0 "name=eth0,bridge=${BRIDGE},ip=dhcp" \
@@ -40,7 +40,7 @@ pct start "$CTID"
 pct enter "$CTID"
 ```
 
-> **Tip:** Find the container's LAN IP inside the LXC with `hostname -I`. For remote access outside your LAN, you can also install Tailscale inside the LXC.
+> **Tip:** Find the container's LAN IP inside the LXC with `hostname -I`. `4096` MB RAM + `2048` MB swap fits comfortably on an 8 GB Proxmox host for 1 local Run at a time; when your host has 16+ GB RAM you can resize live with `pct set 210 --memory 8192`. For remote access outside your LAN, you can also install Tailscale inside the LXC.
 
 ---
 
@@ -125,10 +125,10 @@ chmod 600 /etc/localorchestra/env
 
 ---
 
-## 4. Build the Universal Runner Image & Headless `agy` (`agy-gemini`)
-`claude`, `codex`, and `opencode` are installed automatically inside `deploy/runner/Dockerfile`.
+## 4. Build the Universal Runner Image & Authenticate Providers
+All four Provider CLIs (`claude`, `codex`, `opencode`, and `agy` via `https://antigravity.google/cli/install.sh`) are installed automatically by `deploy/runner/Dockerfile`.
 
-### 4.1 Build the Base Runner Image
+### 4.1 Build the Runner Image
 Run as `orchestrator` on the Proxmox LXC (and on any external Worker Node):
 ```bash
 sudo -u orchestrator docker build \
@@ -137,52 +137,14 @@ sudo -u orchestrator docker build \
   /opt/localorchestra
 ```
 
-### 4.2 Adding Headless `agy` (`agy-gemini`) to the Runner Image
-Because `agy` is distributed as a standalone Linux binary, choose one of the two options below if you use the `agy-gemini` Provider:
-
-#### Option A — Download URL (recommended for automatic continuous upgrades)
-1. Add your `agy` Linux binary download URL to `/etc/localorchestra/env`:
-   ```bash
-   echo 'AGY_INSTALL_URL="https://<your-host-or-release>/agy"' | sudo tee -a /etc/localorchestra/env
-   ```
-2. Build the image with `--build-arg AGY_INSTALL_URL`:
-   ```bash
-   AGY_URL=$(grep -E '^AGY_INSTALL_URL=' /etc/localorchestra/env | tail -n1 | cut -d= -f2- | tr -d "\"'")
-   sudo -u orchestrator docker build \
-     --build-arg "AGY_INSTALL_URL=${AGY_URL}" \
-     -t localorchestra-runner:latest \
-     -f /opt/localorchestra/deploy/runner/Dockerfile \
-     /opt/localorchestra
-   ```
-   Future automatic upgrades via `upgrade.sh` will automatically read `AGY_INSTALL_URL` from `/etc/localorchestra/env` whenever `deploy/runner/` changes.
-
-#### Option B — Copy an existing Linux `agy` binary from your workstation
-If you already have `agy` installed on a Linux machine (usually at `~/.local/bin/agy`):
-1. Copy the binary to the LXC:
-   ```bash
-   # Run on your Linux workstation:
-   scp ~/.local/bin/agy root@<lxc-ip>:/tmp/agy
-   ```
-2. Layer `/tmp/agy` into `localorchestra-runner:latest` inside the LXC:
-   ```bash
-   # Run inside the LXC:
-   mkdir -p /tmp/agy-layer
-   mv /tmp/agy /tmp/agy-layer/agy
-   chmod +x /tmp/agy-layer/agy
-   cat <<'EOF' > /tmp/agy-layer/Dockerfile
-   FROM localorchestra-runner:latest
-   COPY --chown=runner:runner agy /home/runner/.local/bin/agy
-   EOF
-   sudo -u orchestrator docker build -t localorchestra-runner:latest /tmp/agy-layer
-   rm -rf /tmp/agy-layer
-   ```
-
-Verify `agy` is available inside the Runner image:
+Verify the installed Provider CLIs (including `agy`):
 ```bash
 sudo -u orchestrator docker run --rm localorchestra-runner:latest agy --version
 ```
 
-### 4.3 Authenticate Providers (including Headless `agy`)
+> **Note:** To skip installing `agy`, pass `--build-arg AGY_INSTALL_URL=""`. You can also set a custom `AGY_INSTALL_URL` in `/etc/localorchestra/env` (either an installer `.sh` URL or a direct binary URL) and `upgrade.sh` will forward it automatically on future rebuilds.
+
+### 4.2 Authenticate Providers (including Headless `agy`)
 - **Recommended (via Web Dashboard):** After starting the service in Section 5, open `http://<lxc-ip>:8420`, click **Connect** on any Provider (`claude`, `agy-gemini`, `codex`, `opencode`), and complete the OAuth login in the embedded terminal modal. LocalOrchestra forwards the OAuth callback automatically and syncs **Provider Auth** across all online **Worker Nodes**.
 - **Manual CLI fallback for headless `agy`:** Inside Docker/LXC (no D-Bus keyring), `agy` falls back to file-based OAuth storage under `/home/runner/.gemini`. You can bootstrap it manually with:
   ```bash
@@ -212,7 +174,7 @@ curl -fsS http://127.0.0.1:8420/health
 Expected output: `{"status":"ok"}`.
 
 Open `http://<lxc-ip>:8420` in your browser to:
-1. Connect your AI **Providers** (Section 4.3).
+1. Connect your AI **Providers** (Section 4.2).
 2. Add or verify your GitHub **Projects** under `/projects`.
 3. Label any GitHub issue with `ready-for-agent` to watch the first **Run** execute.
 
