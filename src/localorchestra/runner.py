@@ -354,7 +354,11 @@ class DockerRunner(Runner):
             check = self._transport.exec(["test", "-d", mirror_path])
             if check.returncode != 0:
                 parent = str(Path(mirror_path).parent)
-                self._transport.exec(["mkdir", "-p", parent])
+                mkdir_res = self._transport.exec(["mkdir", "-p", parent])
+                if mkdir_res.returncode != 0:
+                    raise RuntimeError(
+                        f"Failed to create mirror directory {parent}: {mkdir_res.stderr}"
+                    )
                 res = self._transport.exec(
                     ["git", "clone", "--mirror", clone_source, mirror_path],
                     timeout=120,
@@ -484,7 +488,14 @@ class DockerRunner(Runner):
 
         for cache_name, container_path in project.cache_volumes.items():
             node_cache_dir = f"{self._node.cache_base}/{cache_name}"
-            self._transport.exec(["mkdir", "-p", node_cache_dir])
+            mkdir_res = self._transport.exec(["mkdir", "-p", node_cache_dir])
+            if mkdir_res.returncode != 0:
+                return RunnerResult(
+                    success=False,
+                    error=f"Failed to create cache directory {node_cache_dir}: {mkdir_res.stderr}",
+                    workdir=workdir,
+                    repo_dir=repo_dir,
+                )
             volume_flags.extend(["-v", f"{node_cache_dir}:{container_path}"])
 
         container_name = f"orch-{run_id}"

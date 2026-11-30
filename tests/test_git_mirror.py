@@ -6,6 +6,8 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 from localorchestra.config import ProjectConfig, WorkerNodeConfig
 from localorchestra.runner import DockerRunner, FakeTransport, LocalTransport
 
@@ -216,3 +218,66 @@ def test_concurrent_run_clones_on_same_repo_serialize_mirror_safely(tmp_path: Pa
     finally:
         runner.cleanup_workdir(w1)
         runner.cleanup_workdir(w2)
+
+
+class _FailingMkdirTransport(FakeTransport):
+    def __init__(self, fail_prefix: str) -> None:
+        super().__init__()
+        self._fail_prefix = fail_prefix
+
+    def exec(
+        self, cmd: list[str], *, cwd: str | None = None, timeout: int = 300
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:2] == ["test", "-d"] and cmd[2].startswith(self._fail_prefix):
+            self.commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+        if cmd[:2] == ["mkdir", "-p"] and cmd[2].startswith(self._fail_prefix):
+            self.commands.append(cmd)
+            return subprocess.CompletedProcess(
+                cmd, 1, "", f"mkdir: cannot create directory '{cmd[2]}': Permission denied"
+            )
+        return super().exec(cmd, cwd=cwd, timeout=timeout)
+
+
+def test_prepare_mirror_surfaces_mkdir_permission_error() -> None:
+    transport = _FailingMkdirTransport("/var/cache/orchestrator/repos")
+    node = WorkerNodeConfig(name="local-lxc")
+    project = ProjectConfig(repo="Gelmi/LocalOrchestra")
+    runner = DockerRunner(transport, node)
+
+    with pytest.raises(RuntimeError, match="Failed to create mirror directory.*Permission denied"):
+        runner.prepare_mirror(project)
+
+    assert not any(cmd[:3] == ["git", "clone", "--mirror"] for cmd in transport.commands)
+
+
+def test_execute_surfaces_cache_dir_mkdir_permission_error() -> None:
+    transport = _FailingMkdirTransport("/var/cache/orchestrator/caches")
+    node = WorkerNodeConfig(name="local-lxc")
+    project = ProjectConfig(
+        repo="Gelmi/LocalOrchestra",
+        cache_volumes={"pnpm-store": "/root/.local/share/pnpm/store"},
+    )
+    runner = DockerRunner(transport, node)
+
+    res = runner.execute(
+        run_id="run-cache-perm",
+        project=project,
+        branch_name="orch/43-test",
+        prompt="Do the work",
+        provider_cmd=["claude", "--print"],
+        provider_env={},
+        docker_image="localorchestra-runner:latest",
+        timeout_seconds=60,
+    )
+
+    assert res.success is False
+    assert "Failed to create cache directory" in res.error
+    assert "Permission denied" in res.error
+    assert not any(cmd[:2] == ["docker", "run"] for cmd in transport.commands)
+
+
+def test_systemd_unit_provisions_cache_directory() -> None:
+    unit_path = Path(__file__).resolve().parent.parent / "deploy" / "lxc" / "localorchestra.service"
+    unit = unit_path.read_text(encoding="utf-8")
+    assert "CacheDirectory=orchestrator" in unit

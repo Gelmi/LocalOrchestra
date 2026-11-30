@@ -101,8 +101,8 @@ sudo -u orchestrator ssh-copy-id <user>@<workstation-ip>
 Clone the repository into `/opt/localorchestra` owned by `orchestrator` (using `git clone` is required for continuous upgrades):
 
 ```bash
-mkdir -p /opt/localorchestra /etc/localorchestra /var/lib/localorchestra/logs/runs
-chown -R orchestrator:orchestrator /opt/localorchestra /var/lib/localorchestra
+mkdir -p /opt/localorchestra /etc/localorchestra /var/lib/localorchestra/logs/runs /var/cache/orchestrator/repos /var/cache/orchestrator/caches
+chown -R orchestrator:orchestrator /opt/localorchestra /var/lib/localorchestra /var/cache/orchestrator
 
 sudo -u orchestrator git clone https://github.com/Gelmi/LocalOrchestra.git /opt/localorchestra
 sudo -u orchestrator bash -lc 'cd /opt/localorchestra && uv sync --frozen --no-dev'

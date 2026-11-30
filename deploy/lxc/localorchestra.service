@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=orchestrator
 Group=orchestrator
+CacheDirectory=orchestrator
 WorkingDirectory=/opt/localorchestra
 EnvironmentFile=-/etc/localorchestra/env
 ExecStart=/usr/local/bin/uv run --no-sync localorchestra --config /etc/localorchestra/config.yaml
