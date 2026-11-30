@@ -1,0 +1,13 @@
+{% extends "_base.html" %}
+{% block title %}Providers — LocalOrchestra Dashboard{% endblock %}
+{% block app_bar_subtitle %}Provider Management{% endblock %}
+{% block app_bar_actions %}
+  {% include "_controls.html" %}
+{% endblock %}
+{% block body %}
+  <section class="md-card" id="providers-panel" hx-get="/partials/providers" hx-trigger="every 5s" hx-swap="innerHTML">
+    {% include "_providers.html" %}
+  </section>
+
+  {% include "_provider_modals.html" %}
+{% endblock %}

@@ -349,6 +349,17 @@ def create_dashboard_app(
         }
         return templates.TemplateResponse(request, "index.html", ctx)
 
+    @app.get("/providers", response_class=HTMLResponse)
+    def providers_page(request: Request) -> HTMLResponse:
+        ctx = {
+            "request": request,
+            "active_nav": "providers",
+            **_controls_context(),
+            **_nodes_context(),
+            **_providers_context(),
+        }
+        return templates.TemplateResponse(request, "providers.html", ctx)
+
     @app.get("/projects", response_class=HTMLResponse)
     def projects_page(request: Request) -> HTMLResponse:
         ctx = {
