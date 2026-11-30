@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   checks:
@@ -15,3 +16,16 @@ jobs:
       - run: uv run ruff check src tests
       - run: uv run mypy src
       - run: uv run pytest -v
+
+  deploy:
+    needs: checks
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: [self-hosted, linux, localorchestra-lxc]
+    timeout-minutes: 45
+    concurrency:
+      group: deploy-proxmox-lxc
+      cancel-in-progress: false
+    steps:
+      - name: Upgrade LocalOrchestra on Proxmox LXC
+        shell: bash
+        run: /opt/localorchestra/deploy/lxc/upgrade.sh
