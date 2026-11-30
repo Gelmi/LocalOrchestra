@@ -10,6 +10,7 @@ Group=orchestrator
 WorkingDirectory=/opt/localorchestra
 EnvironmentFile=-/etc/localorchestra/env
 ExecStart=/usr/local/bin/uv run --no-sync localorchestra --config /etc/localorchestra/config.yaml
+TimeoutStopSec=2100
 Restart=on-failure
 RestartSec=10
 
