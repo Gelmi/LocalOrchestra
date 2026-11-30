@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse
@@ -216,7 +217,7 @@ def create_dashboard_app(
                 }
         return {"authenticated": False, "auth_dir": None, "worker_node": None}
 
-    def _providers_context() -> dict:
+    def _providers_context(*, overview: bool = False) -> dict:
         cooldowns = db.list_cooldowns()
         quotas = db.list_quota_snapshots()
         overrides = db.list_provider_overrides()
@@ -226,6 +227,9 @@ def create_dashboard_app(
         for base_pc in config.providers:
             override = overrides.get(base_pc.name)
             pc = apply_provider_override(base_pc, override)
+            auth_status = _provider_auth_status(pc.name, telemetry_map)
+            if overview and not (pc.enabled and auth_status["authenticated"]):
+                continue
             cd = cooldowns.get(pc.name)
             remaining = ""
             reason = ""
@@ -235,7 +239,6 @@ def create_dashboard_app(
                 mins, rem_s = divmod(secs, 60)
                 remaining = f"{mins}m {rem_s:02d}s"
             quota_view = _format_quota_snapshot(quotas.get(pc.name), now=now)
-            auth_status = _provider_auth_status(pc.name, telemetry_map)
             providers.append(
                 {
                     "name": pc.name,
@@ -257,7 +260,7 @@ def create_dashboard_app(
                     **quota_view,
                 }
             )
-        return {"providers": providers}
+        return {"providers": providers, "providers_overview": overview}
 
     def _projects_context() -> dict:
         yaml_by_repo = {p.repo: p for p in config.projects}
@@ -344,7 +347,7 @@ def create_dashboard_app(
             **_controls_context(),
             **_queue_context(),
             **_nodes_context(),
-            **_providers_context(),
+            **_providers_context(overview=True),
             **_runs_context(),
         }
         return templates.TemplateResponse(request, "index.html", ctx)
@@ -356,7 +359,7 @@ def create_dashboard_app(
             "active_nav": "providers",
             **_controls_context(),
             **_nodes_context(),
-            **_providers_context(),
+            **_providers_context(overview=False),
         }
         return templates.TemplateResponse(request, "providers.html", ctx)
 
@@ -382,9 +385,17 @@ def create_dashboard_app(
     def partial_nodes(request: Request) -> HTMLResponse:
         return templates.TemplateResponse(request, "_nodes.html", {"request": request, **_nodes_context()})
 
+    def _render_providers_partial(request: Request, view: str | None = None) -> HTMLResponse:
+        overview = _is_overview_providers_request(request, view)
+        return templates.TemplateResponse(
+            request,
+            "_providers.html",
+            {"request": request, **_providers_context(overview=overview)},
+        )
+
     @app.get("/partials/providers", response_class=HTMLResponse)
-    def partial_providers(request: Request) -> HTMLResponse:
-        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+    def partial_providers(request: Request, view: str | None = None) -> HTMLResponse:
+        return _render_providers_partial(request, view)
 
     @app.get("/partials/runs", response_class=HTMLResponse)
     def partial_runs(request: Request) -> HTMLResponse:
@@ -406,23 +417,27 @@ def create_dashboard_app(
         return templates.TemplateResponse(request, "_controls.html", {"request": request, **_controls_context()})
 
     @app.post("/controls/providers/refresh-all-quotas", response_class=HTMLResponse)
-    def refresh_all_provider_quotas(request: Request) -> HTMLResponse:
+    def refresh_all_provider_quotas(request: Request, view: str | None = None) -> HTMLResponse:
         if orchestrator is None:
             raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
         orchestrator.refresh_all_provider_quotas()
-        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+        return _render_providers_partial(request, view)
 
     @app.post("/controls/providers/{provider_name}/refresh-quota", response_class=HTMLResponse)
-    def refresh_provider_quota(request: Request, provider_name: str) -> HTMLResponse:
+    def refresh_provider_quota(
+        request: Request, provider_name: str, view: str | None = None
+    ) -> HTMLResponse:
         if orchestrator is None:
             raise HTTPException(status_code=503, detail="Orchestrator controls unavailable")
         orchestrator.refresh_provider_quota(provider_name)
-        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+        return _render_providers_partial(request, view)
 
     @app.post("/controls/providers/{provider_name}/clear-cooldown", response_class=HTMLResponse)
-    def clear_provider_cooldown(request: Request, provider_name: str) -> HTMLResponse:
+    def clear_provider_cooldown(
+        request: Request, provider_name: str, view: str | None = None
+    ) -> HTMLResponse:
         db.clear_cooldown(provider_name)
-        return templates.TemplateResponse(request, "_providers.html", {"request": request, **_providers_context()})
+        return _render_providers_partial(request, view)
 
     @app.post("/controls/providers/{provider_name}/config", response_class=HTMLResponse)
     def update_provider_config(
@@ -709,6 +724,16 @@ def create_dashboard_app(
                 pass
 
     return app
+
+
+def _is_overview_providers_request(request: Request, view: str | None = None) -> bool:
+    """Resolve whether a Providers partial/control request originated from Overview (/)."""
+    if view is not None:
+        return view == "overview"
+    hx_current_url = request.headers.get("hx-current-url")
+    if hx_current_url:
+        return (urlsplit(hx_current_url).path or "/") == "/"
+    return False
 
 
 def _issue_url(repo: str, number: int) -> str:

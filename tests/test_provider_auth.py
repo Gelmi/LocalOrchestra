@@ -335,11 +335,11 @@ def test_dashboard_websocket_login_streams_pty_and_cleans_up() -> None:
     app = create_dashboard_app(config, db, runners, orchestrator=orch)
     client = TestClient(app)
 
-    # Dashboard HTML contains Authenticate button and modal
-    home = client.get("/")
-    assert home.status_code == 200
-    assert "Authenticate" in home.text
-    assert "provider-auth-modal" in home.text
+    # Providers management page contains Authenticate button and modal
+    providers_page = client.get("/providers")
+    assert providers_page.status_code == 200
+    assert "Authenticate" in providers_page.text
+    assert "provider-auth-modal" in providers_page.text
 
     with client.websocket_connect("/ws/providers/codex/login") as ws:
         banner = ws.receive_text()

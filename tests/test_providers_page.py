@@ -157,10 +157,10 @@ def test_top_nav_includes_providers_tab_with_active_styling_and_keeps_overview_i
         assert "md-top-nav__link--active" in _extract_nav_link(home.text, "/")
         assert "md-top-nav__link--active" not in _extract_nav_link(home.text, "/providers")
         assert "md-top-nav__link--active" not in _extract_nav_link(home.text, "/projects")
-        # Overview stays working as-is in this slice
+        # Overview keeps Providers & Quotas card without management modals (#44)
         assert 'id="providers-panel"' in home.text
-        assert 'id="provider-auth-modal"' in home.text
-        assert 'id="provider-config-modal"' in home.text
+        assert 'id="provider-auth-modal"' not in home.text
+        assert 'id="provider-config-modal"' not in home.text
 
         providers_page = client.get("/providers")
         assert providers_page.status_code == 200
